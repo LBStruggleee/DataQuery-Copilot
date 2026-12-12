@@ -1,6 +1,6 @@
 # DataQuery-Copilot 优化技术方案（Engineering Spec）
 
-> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）、**Phase 3（OPT-08 ~ OPT-11 全栈多表升级）**及 **BIRD 公开基准最终权威验收（§3.6.3）**已全部实现并完成实测；Phase 4（OPT-07 MCP）按需待定
+> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）、Phase 3（OPT-08 ~ OPT-11 全栈多表升级）、**Phase 4（OPT-07 只读 MCP Server）**及 **BIRD 公开基准最终权威验收（§3.6.3）**已全部完成并通过全量验证
 > **受众**：代码实现 Agent 与工程维护者
 > **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
 > **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
@@ -25,14 +25,14 @@
 | **Phase 3 (P1)** | **OPT-09** 多表查询引擎、多表探针与 JOIN 扇出保护 | ✅ 已完成 | Commit `f7252c3`（3A）：`src/query_engine.py`（`table_names`/`tables_used`/`fanout_warning`）、`src/empty_probe.py`（`probe_filters_multi`）、`src/fanout_guard.py`（`check_join_fanout`）、`tests/test_multi_table.py` |
 | **Phase 3 (P1)** | **OPT-10** 多表 API v1、多 Sheet/`.sqlite` 导入与关系管理 | ✅ 已完成 | Commit `35407a7`（3B）：`api/datasets.py`（`dataset_relations`、`group_id`、`register_batch_import`、`replace_relations`）、`api/models.py`、`api/services.py`、`api/main.py`、`tests/test_multi_table_api.py` |
 | **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ✅ 已完成 | Commit `35407a7`（3B）：`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`apiV1/*`（`vitest` 29 passed + `vite build` 通过） |
-| **Phase 4 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.11 节（按需开放，可复用多表引擎） |
-| **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ✅ 已完成 | `eval/seed_bird.py`（Dev 1,531 题 / 11 库）、`eval/run_eval.py`（`--scoring bird_ex`）、`tests/test_eval_runner.py`；30 题双臂实测 `43.3% -> 56.7%`（`+13.3pp`，0 退化） |
+| **Phase 4 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ✅ 已完成 | `mcp_server/__init__.py`、`mcp_server/server.py`（4 个只读工具支持单/多表）、`mcp_server/README.md`、`pyproject.toml`（可选 `mcp` 依赖与 `dataquery-mcp` 入口）、`tests/test_mcp_server.py` |
+| **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ✅ 已完成 | Commit `624f020`：`eval/seed_bird.py`（Dev 1,531 题 / 11 库）、`eval/run_eval.py`（`--scoring bird_ex`）、`tests/test_eval_runner.py`；30 题双臂实测 `43.3% -> 56.7%`（`+13.3pp`，0 退化） |
 
 ### 0.2 当前验证基线与本地测试环境
 
 - **运行时依赖**：已安装 `sqlglot==30.40.0`（已在 `pyproject.toml` 和 `requirements.txt` 声明 `sqlglot>=25.0.0`）。
 - **测试状态**：
-  - 后端：`python -m pytest tests/ -q` → **344 passed**（Phase 3A 新增 `tests/test_multi_table.py` 8 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 扩充至 8 个用例）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 344。
+  - 后端：`python -m pytest tests/ -q` → **350 passed**（Phase 4 新增 `tests/test_mcp_server.py` 6 个用例；Phase 3A 新增 `tests/test_multi_table.py` 8 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 扩充至 8 个用例）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 350。
   - 前端：`vitest run` → **29 passed**，`tsc --noEmit` 与 `vite build` 通过。
   - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 1 ~ Phase 3 全部新增与改造模块。
 - **本地测试 `.env`（严禁提交/推送）**：根目录已建立 `.env`（位于 `.gitignore` 第 1 行），配置 OpenAI 兼容测试入口 `LLM_BASE_URL=https://discovery-api.intern-ai.org.cn/v1`，常用测试模型 `Sage-S2.1-Flash`。
@@ -595,12 +595,13 @@ class TableRelation:
 | Modify (API) | `api/datasets.py`、`api/models.py`、`api/services.py`、`api/main.py`、`tests/test_multi_table_api.py` | `dataset_relations` DDL；多 Sheet `.xlsx` 与 `.sqlite`（魔数/系统表/配额/视图隔离）批量导入；`datasets: list[str]` 联查兼容旧 `dataset`；`/workspace/schema` 与 `/relations` CRUD 校验 |
 | Modify (UI) | `frontend/src/apiV1/types.ts`、`client.ts`、`App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`envelope.test.ts` | 多表勾选（1~10 表）与请求体构造；跨表 Schema 搜索与折叠；表间关联列表维护；`AbortController` 取消在途并发与 Vitest/构建通过 |
 
-### Phase 4（P2 — 按需待定）：OPT-07
+### Phase 4（P2 — 已完成）：OPT-07
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
-| Create | `mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`、`tests/test_mcp_server.py` | 4 个只读工具响应结构；数据集隔离；超 100 行截断；无写操作暴露 |
+| Create | `mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`、`tests/test_mcp_server.py` | 4 个只读工具响应结构；单/多表支持与数据集隔离；超 100 行截断；缺省 `mcp` 依赖明确报错提示；无写操作暴露 |
+| Modify | `pyproject.toml` | 可选依赖 `mcp>=1.0.0`、`dataquery-mcp` CLI 入口、`packages` 包含 `mcp_server` |
 
-### 最终权威验收（Final Benchmark — 已完成）：BIRD 公开基准（对齐 `NVIDIA/auto-ontology-eval`）
+### 最终权威验收（Final Benchmark — 已完成，Commit `624f020`）：BIRD 公开基准（对齐 `NVIDIA/auto-ontology-eval`）
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `eval/seed_bird.py`（产出 `eval/datasets/bird/bench.json`，不入库） | 单表/多表全量筛选；`evidence -> glossary` 转换；多库抽样参数 |

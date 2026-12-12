@@ -28,12 +28,16 @@ dev = [
     # pytest>=9.0.3：修复 PYSEC-2026-1845（与 requirements-dev.txt 同步）
     "pytest>=9.0.3,<10.0.0",
 ]
+mcp = [
+    "mcp>=1.0.0",
+]
 
 [project.scripts]
 dataquery-copilot = "src.cli:main"
+dataquery-mcp = "mcp_server.server:main"
 
 [tool.setuptools]
-packages = ["api", "src"]
+packages = ["api", "mcp_server", "src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
