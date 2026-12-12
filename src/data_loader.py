@@ -9,12 +9,15 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
 import pandas as pd
 
+_SYSTEM_TABLES = frozenset({"api_keys", "datasets", "dataset_glossary", "dataset_relations"})
+_MAX_MULTI_SAMPLE_TABLES = 4
+_MAX_MULTI_SAMPLE_COLS = 60
 _LEADING_ZERO_CODE_RE = re.compile(r"0\d+")
 _DATE_SAMPLE_RE = re.compile(
     r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?|\d{4}-\d{2})$"
@@ -204,6 +207,98 @@ class DataLoader:
         table_info["row_count"] = len(df)
         return table_info
 
+    @classmethod
+    def sanitize_table_identifier(cls, raw_name: str, prefix: str = "") -> str:
+        """将任意 Sheet/源名清洗为安全的 ASCII SQLite 表标识符。"""
+        base = re.sub(r"[^A-Za-z0-9_]+", "_", str(raw_name)).strip("_")
+        if prefix:
+            clean_prefix = re.sub(r"[^A-Za-z0-9_]+", "_", str(prefix)).strip("_")
+            if clean_prefix:
+                base = f"{clean_prefix}_{base}" if base else clean_prefix
+        if not base:
+            base = "sheet"
+        if base[0].isdigit():
+            base = f"sheet_{base}"
+        return cls.validate_table_name(base)
+
+    def load_excel_all_sheets(
+        self,
+        filepath: str,
+        table_prefix: str = "",
+    ) -> list[dict[str, Any]]:
+        """读取 Excel 所有非空工作表并批量写入 SQLite。"""
+        if not os.path.exists(filepath):
+            raise FileNotFoundError(f"文件不存在: {filepath}")
+
+        sheets = pd.read_excel(filepath, sheet_name=None)
+        results: list[dict[str, Any]] = []
+        used_names: set[str] = set()
+
+        for sheet_name, df in sheets.items():
+            if len(df.columns) == 0:
+                continue
+            base_tbl = self.sanitize_table_identifier(str(sheet_name), prefix=table_prefix)
+            tbl = base_tbl
+            suffix = 2
+            while tbl.lower() in used_names:
+                tbl = self.validate_table_name(f"{base_tbl}_{suffix}")
+                suffix += 1
+            used_names.add(tbl.lower())
+
+            df = self._optimize_dtypes(df)
+            df.to_sql(tbl, self.conn, if_exists="replace", index=False)
+            info = self.get_table_info(tbl)
+            info["row_count"] = len(df)
+            info["sheet_name"] = str(sheet_name)
+            results.append(info)
+
+        if not results:
+            raise ValueError(f"Excel 文件中未包含有效非空工作表: {filepath}")
+        return results
+
+    def list_user_tables(self) -> list[str]:
+        """列出当前库中的所有业务数据表（过滤 sqlite_* 与平台管理表）。"""
+        rows = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        return [str(r[0]) for r in rows if str(r[0]).lower() not in _SYSTEM_TABLES]
+
+    def get_foreign_keys(self, table_name: str) -> list[dict[str, str]]:
+        """读取指定表的显式外键定义。"""
+        validated = self.validate_table_name(table_name)
+        rows = self.conn.execute(f'PRAGMA foreign_key_list("{validated}")').fetchall()
+        pk_cache: dict[str, Optional[str]] = {}
+        fks: list[dict[str, str]] = []
+        for row in rows:
+            to_table = str(row[2] or "").strip()
+            from_col = str(row[3] or "").strip()
+            to_col = str(row[4] or "").strip() if row[4] is not None else ""
+            if not to_table or not from_col:
+                continue
+            if not to_col:
+                if to_table not in pk_cache:
+                    pk_cache[to_table] = self._resolve_single_pk(to_table)
+                to_col = pk_cache[to_table] or ""
+            if not to_col:
+                continue
+            fks.append({
+                "from_table": validated,
+                "from_col": from_col,
+                "to_table": to_table,
+                "to_col": to_col,
+            })
+        return fks
+
+    def _resolve_single_pk(self, table_name: str) -> Optional[str]:
+        """当 SQLite FK 省略目标列名时，查询目标表的单列主键。"""
+        try:
+            validated = self.validate_table_name(table_name)
+        except ValueError:
+            return None
+        cols = self.conn.execute(f'PRAGMA table_info("{validated}")').fetchall()
+        pks = [str(c[1]) for c in cols if int(c[5] or 0) > 0]
+        return pks[0] if len(pks) == 1 else None
+
     def _optimize_dtypes(self, df: pd.DataFrame) -> pd.DataFrame:
         """委托共用类型推断与优化函数，保持向后兼容。"""
         return optimize_dataframe_dtypes(df)
@@ -351,6 +446,7 @@ class DataLoader:
         table_name: str = "orders",
         include_profile: Optional[bool] = None,
         profile: Optional[dict[str, Any]] = None,
+        max_samples_override: Optional[int] = None,
     ) -> str:
         """获取表结构的文本描述，直接嵌入 prompt。
 
@@ -375,6 +471,8 @@ class DataLoader:
             if len(cols) > _PROFILE_WIDE_TABLE_COL_THRESHOLD
             else _PROFILE_SAMPLE_MAX_VALUES
         )
+        if max_samples_override is not None:
+            max_samples = min(max_samples, max(0, int(max_samples_override)))
         lines = [f"表名: {info['table_name']} (总行数: {prof.get('row_count', 0)})", "列:"]
         for col in cols:
             tags: list[str] = []
@@ -394,6 +492,67 @@ class DataLoader:
             suffix = f" {' '.join(tags)}" if tags else ""
             lines.append(f"  - {col['name']} ({col['type']}){suffix}")
         return "\n".join(lines)
+
+    def get_multi_table_schema_text(
+        self,
+        table_names: Sequence[str],
+        profiles: Optional[Mapping[str, dict[str, Any]]] = None,
+        relations: Optional[Sequence[Any]] = None,
+        include_profile: Optional[bool] = None,
+    ) -> str:
+        """获取多张表的紧凑 Schema 描述与表间关联关系段。"""
+        if not table_names:
+            raise ValueError("table_names 不能为空")
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_tbl in table_names:
+            tbl = self.validate_table_name(raw_tbl)
+            key = tbl.lower()
+            if key not in seen:
+                seen.add(key)
+                deduped.append(tbl)
+
+        total_cols = sum(len(self.get_table_info(t).get("columns", [])) for t in deduped)
+        sample_cap: Optional[int] = None
+        if total_cols > _MAX_MULTI_SAMPLE_COLS:
+            sample_cap = 2
+        elif len(deduped) >= _MAX_MULTI_SAMPLE_TABLES:
+            sample_cap = 4
+
+        blocks = [
+            self.get_schema_text(
+                tbl,
+                include_profile=include_profile,
+                profile=profiles.get(tbl) if profiles else None,
+                max_samples_override=sample_cap,
+            )
+            for tbl in deduped
+        ]
+        schema_str = "\n\n".join(blocks)
+
+        if relations:
+            rel_lines = ["表间关联关系 (RELATIONS):"]
+            for rel in relations:
+                if isinstance(rel, Mapping):
+                    lt = rel.get("left_table", "")
+                    lc = rel.get("left_col", "")
+                    rt = rel.get("right_table", "")
+                    rc = rel.get("right_col", "")
+                    card = rel.get("cardinality", "N:1")
+                    conf = float(rel.get("confidence", 1.0))
+                else:
+                    lt = getattr(rel, "left_table", "")
+                    lc = getattr(rel, "left_col", "")
+                    rt = getattr(rel, "right_table", "")
+                    rc = getattr(rel, "right_col", "")
+                    card = getattr(rel, "cardinality", "N:1")
+                    conf = float(getattr(rel, "confidence", 1.0))
+                if lt and lc and rt and rc:
+                    rel_lines.append(f"  - {lt}.{lc} -> {rt}.{rc} [{card}, 置信度 {conf:.2f}]")
+            if len(rel_lines) > 1:
+                schema_str = f"{schema_str}\n\n" + "\n".join(rel_lines)
+
+        return schema_str
 
     def execute_query(
         self,

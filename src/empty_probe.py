@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import numbers
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -155,6 +156,7 @@ def extract_filter_predicates(
             col_name = cols[0].name
             if not col_name:
                 continue
+            qualifier = (cols[0].table or "").strip() or None
 
             node_copy = node.copy()
             for c in node_copy.find_all(exp.Column):
@@ -172,6 +174,7 @@ def extract_filter_predicates(
             )
             found.append({
                 "column": col_name,
+                "qualifier": qualifier,
                 "predicate_sql": pred_sql,
                 "is_date_func": is_date_func,
                 "is_text_like": is_text_like,
@@ -251,6 +254,76 @@ def probe_filters(
         )
 
     return findings
+
+
+def probe_filters_multi(
+    loader: DataLoader,
+    table_columns: Mapping[str, Sequence[str]],
+    statement: exp.Expr,
+    predicates: list[dict[str, Any]],
+) -> list[ProbeFinding]:
+    """多表场景按 AST 表别名或唯一归属物理表路由过滤谓词并探针试跑。"""
+    if not predicates or not table_columns:
+        return []
+
+    derived = {
+        cte.alias_or_name.lower()
+        for cte in statement.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+    derived |= {sq.alias.lower() for sq in statement.find_all(exp.Subquery) if sq.alias}
+
+    canonical_tables = {str(t).lower(): str(t) for t in table_columns}
+    alias_to_table: dict[str, str] = {}
+    referenced_tables: list[str] = []
+    seen_ref: set[str] = set()
+
+    for tbl in statement.find_all(exp.Table):
+        name = (tbl.name or "").strip()
+        if not name:
+            continue
+        name_l = name.lower()
+        if name_l in derived:
+            continue
+        canonical = canonical_tables.get(name_l)
+        if not canonical:
+            continue
+        alias_l = (tbl.alias_or_name or name).lower()
+        alias_to_table[alias_l] = canonical
+        alias_to_table.setdefault(name_l, canonical)
+        if name_l not in seen_ref:
+            seen_ref.add(name_l)
+            referenced_tables.append(canonical)
+
+    col_scope_tables = referenced_tables or list(table_columns.keys())
+    col_owners: dict[str, list[str]] = {}
+    for tbl_name in col_scope_tables:
+        for col in table_columns.get(tbl_name, ()):
+            col_owners.setdefault(str(col).lower(), []).append(tbl_name)
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for pred in predicates:
+        col_raw = str(pred.get("column") or "")
+        if not col_raw:
+            continue
+        qualifier = str(pred.get("qualifier") or "").strip().lower()
+        target_table: str | None = None
+        if qualifier:
+            if qualifier in derived:
+                continue
+            target_table = alias_to_table.get(qualifier)
+        else:
+            owners = col_owners.get(col_raw.lower(), [])
+            if len(owners) == 1:
+                target_table = owners[0]
+
+        if target_table:
+            grouped.setdefault(target_table, []).append(pred)
+
+    all_findings: list[ProbeFinding] = []
+    for tbl_name, preds in grouped.items():
+        all_findings.extend(probe_filters(loader, tbl_name, preds))
+    return all_findings
 
 
 def _collect_column_hint(

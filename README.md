@@ -122,7 +122,7 @@ dataquery-copilot/
 ├── render.yaml             # Render 前后端 Blueprint
 ├── .github/workflows/      # CI：全量后端测试 / lint / 前端构建 / 密钥清扫
 ├── load/                  # 负载压测脚本（load/soak.py）与说明（load/README.md）
-├── tests/                 # 单元测试（pytest，327 个用例）
+├── tests/                 # 单元测试（pytest，334 个用例）
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_api.py
@@ -162,7 +162,7 @@ dataquery-copilot/
 - [x] 可视化输出
 - [x] SQL 安全校验增强（词边界匹配 + 字符串/注释过滤）
 - [x] 批量查询 CLI（从文件读取 + 汇总报告）
-- [x] 单元测试（pytest，327 个测试用例）
+- [x] 单元测试（pytest，334 个测试用例）
 - [x] 性能优化（查询缓存 + SQL 自动重试 + 查询日志）
 - [x] React 工作台 v0 与核心交互
 - [x] 深浅主题、响应式和键盘交互
@@ -202,7 +202,7 @@ python -m src.cli batch questions.txt --output report.txt
 
 ### 单元测试
 ```bash
-python -m pytest tests/ -v        # 后端测试（327 个用例）
+python -m pytest tests/ -v        # 后端测试（334 个用例）
 cd frontend && npm test           # 前端 vitest 单测
 ```
 
@@ -238,5 +238,5 @@ python -c "import sqlite3; print(sqlite3.connect('/tmp/restored.db').execute('SE
 
 ### CI 检查
 
-GitHub Actions 会执行全量后端测试（`pytest tests/ -q`，327 个用例）、前端 vitest 单测、Playwright e2e 真实链路（经 `scripts/e2e_up.sh` 自动签发测试 Key）、依赖安全审计（pip-audit / npm audit）、非阻塞 ruff lint 与 mypy 类型检查、React 生产构建与密钥清扫，配置文件为 `.github/workflows/ci.yml`。
+GitHub Actions 会执行全量后端测试（`pytest tests/ -q`，334 个用例）、前端 vitest 单测、Playwright e2e 真实链路（经 `scripts/e2e_up.sh` 自动签发测试 Key）、依赖安全审计（pip-audit / npm audit）、非阻塞 ruff lint 与 mypy 类型检查、React 生产构建与密钥清扫，配置文件为 `.github/workflows/ci.yml`。
 依赖更新由 [Dependabot](.github/dependabot.yml) 管理（pip / npm / GitHub Actions，周更）。

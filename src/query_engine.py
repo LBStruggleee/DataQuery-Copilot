@@ -6,27 +6,33 @@
 """
 
 import hashlib
-import os
 import json
+import logging
+import os
 import re
 import time
-import logging
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Optional
+
 import pandas as pd
+from sqlglot import exp
 from tabulate import tabulate
 
-from .data_loader import DataLoader
 from .data_cleaner import DataCleaner
+from .data_loader import DataLoader
 from .empty_probe import (
     extract_filter_predicates,
     format_probe_feedback,
     normalize_sql_for_compare,
     probe_filters,
+    probe_filters_multi,
     should_probe_empty_result,
 )
+from .fanout_guard import check_join_fanout
 from .llm_client import LLMClient
+from .relation_inferrer import infer_table_relations
 from .sql_guard import GuardResult, check_read_query, check_schema_names
 
 logger = logging.getLogger(__name__)
@@ -63,6 +69,34 @@ def _parse_unanswerable(sql: str) -> Optional[str]:
     return match.group(1).strip() or "当前数据表缺少回答该问题所需的字段或指标"
 
 
+def _extract_tables_used(
+    sql: str,
+    statement: Optional[exp.Expr],
+    allowed_tables: Sequence[str],
+) -> list[str]:
+    """从终版 SQL AST 提取实际引用的物理白名单表名（排除 CTE 别名）。"""
+    stmt = statement
+    if stmt is None and sql:
+        guard = check_read_query(sql)
+        stmt = guard.statement
+    if stmt is None:
+        return []
+    derived = {cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE) if cte.alias_or_name}
+    derived |= {sq.alias.lower() for sq in stmt.find_all(exp.Subquery) if sq.alias}
+    canonical = {str(t).lower(): str(t) for t in allowed_tables}
+    used: list[str] = []
+    seen: set[str] = set()
+    for tbl in stmt.find_all(exp.Table):
+        name_l = (tbl.name or "").lower()
+        if not name_l or name_l in derived:
+            continue
+        real = canonical.get(name_l)
+        if real and name_l not in seen:
+            seen.add(name_l)
+            used.append(real)
+    return sorted(used)
+
+
 class QueryEngine:
     """智能查询引擎：自然语言 -> SQL -> 结果"""
 
@@ -77,16 +111,37 @@ class QueryEngine:
         enable_empty_probe: Optional[bool] = None,
         table_profile: Optional[dict] = None,
         glossary_text: Optional[str] = None,
+        table_names: Optional[Sequence[str]] = None,
+        table_profiles: Optional[Mapping[str, dict[str, Any]]] = None,
+        relations: Optional[Sequence[Any]] = None,
+        enable_fanout_guard: Optional[bool] = None,
     ):
         self.loader = DataLoader(db_path)
         self.cleaner = DataCleaner()
         self.llm = LLMClient()
-        self.table_name = table_name
+        if table_names is not None:
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for raw_t in table_names:
+                t = self.loader.validate_table_name(raw_t)
+                if t.lower() not in seen:
+                    seen.add(t.lower())
+                    deduped.append(t)
+            if not deduped:
+                raise ValueError("table_names 不能为空")
+            self.table_names: tuple[str, ...] = tuple(deduped)
+            self.table_name = self.table_names[0]
+        else:
+            self.table_names = (table_name,)
+            self.table_name = table_name
 
         self.enable_profile = _resolve_bool_flag(enable_profile, "DQC_SCHEMA_PROFILE_ENABLED", True)
         self.enable_sql_guard = _resolve_bool_flag(enable_sql_guard, "DQC_SQLGLOT_GUARD_ENABLED", True)
         self.enable_empty_probe = _resolve_bool_flag(enable_empty_probe, "DQC_EMPTY_PROBE_ENABLED", True)
+        self.enable_fanout_guard = _resolve_bool_flag(enable_fanout_guard, "DQC_FANOUT_GUARD_ENABLED", True)
         self._table_profile = table_profile
+        self._table_profiles: dict[str, dict[str, Any]] = dict(table_profiles) if table_profiles else {}
+        self._relations: Optional[list[Any]] = list(relations) if relations is not None else None
         cleaned_glossary = glossary_text.strip() if glossary_text else ""
         self._glossary_text: Optional[str] = cleaned_glossary or None
 
@@ -146,9 +201,14 @@ class QueryEngine:
         if max_retries < 0:
             raise ValueError(f"max_retries 不能为负数，当前为: {max_retries}")
 
-        # 0. 缓存检查：相同问题（同一张表、同口径配置）不重复调用 API
-        # 缓存键必须包含表名：切换表后同问题的正确答案不同；未配置 glossary 时保持历史键格式兼容
-        cache_key = f"{self.table_name}::{question.strip().lower()}"
+        # 0. 缓存检查：相同问题（同一表集合、同口径配置）不重复调用 API
+        # 缓存键必须包含表名：切换表后同问题的正确答案不同；单表且未配置 glossary 时保持历史键格式兼容
+        table_scope_key = (
+            self.table_name
+            if len(self.table_names) == 1
+            else "|".join(sorted(self.table_names))
+        )
+        cache_key = f"{table_scope_key}::{question.strip().lower()}"
         if self._glossary_text:
             g_hash = hashlib.sha1(self._glossary_text.encode("utf-8")).hexdigest()[:8]
             cache_key = f"{cache_key}::g={g_hash}"
@@ -171,17 +231,50 @@ class QueryEngine:
             "retries": 0,
             "from_cache": False,
             "probed": False,
+            "tables_used": [],
+            "fanout_warning": None,
         }
 
-        # 1. 获取表结构（OPT-01：附带轻量画像摘要；优先使用外部注入缓存）
-        schema_text = self.loader.get_schema_text(
-            self.table_name,
-            include_profile=self.enable_profile,
-            profile=self._table_profile,
-        )
-        table_info = self.loader.get_table_info(self.table_name)
-        col_names = [c["name"] for c in table_info.get("columns", [])]
-        table_columns = {self.table_name: col_names} if col_names else {}
+        # 1. 获取表结构（OPT-01 / OPT-08：单表或带关系摘要的多表上下文；优先使用外部注入缓存）
+        table_columns: dict[str, list[str]] = {}
+        for tbl in self.table_names:
+            t_info = self.loader.get_table_info(tbl)
+            cols = [c["name"] for c in t_info.get("columns", [])]
+            if cols:
+                table_columns[tbl] = cols
+
+        profiles_map: dict[str, dict[str, Any]] = {}
+        if len(self.table_names) == 1:
+            single_prof = self._table_profile or self._table_profiles.get(self.table_name)
+            if single_prof is not None:
+                profiles_map[self.table_name] = single_prof
+            schema_text = self.loader.get_schema_text(
+                self.table_name,
+                include_profile=self.enable_profile,
+                profile=single_prof,
+            )
+        else:
+            if self.enable_profile or self.enable_fanout_guard:
+                for tbl in self.table_names:
+                    prof = self._table_profiles.get(tbl)
+                    if prof is None:
+                        try:
+                            prof = self.loader.profile_table(tbl)
+                            self._table_profiles[tbl] = prof
+                        except Exception:
+                            prof = None
+                    if prof is not None:
+                        profiles_map[tbl] = prof
+            if self._relations is None:
+                self._relations = infer_table_relations(
+                    self.loader, self.table_names, profiles=profiles_map or None
+                )
+            schema_text = self.loader.get_multi_table_schema_text(
+                self.table_names,
+                profiles=profiles_map if self.enable_profile else None,
+                relations=self._relations,
+                include_profile=self.enable_profile,
+            )
 
         # 2. 调用 LLM 生成 SQL
         try:
@@ -229,10 +322,11 @@ class QueryEngine:
 
         result["valid"] = True
 
-        # 4. 执行查询（带执行前表/列幻觉检查 + 自动重试 + 空结果探针 + 探针降级兜底）
+        # 4. 执行查询（带执行前表/列幻觉检查 + JOIN 扇出防护 + 自动重试 + 空结果探针 + 探针降级兜底）
         df = None
         failure_history: list = []
         empty_probed = False
+        fanout_retried = False
         probe_fallback: Optional[dict[str, Any]] = None
 
         def _restore_probe_fallback(reason_msg: str) -> pd.DataFrame:
@@ -332,7 +426,7 @@ class QueryEngine:
                     schema_problems = check_schema_names(
                         guard_res.statement,
                         table_columns,
-                        allowed_tables=(self.table_name,),
+                        allowed_tables=self.table_names,
                     )
                     if schema_problems:
                         next_sql, next_guard, err_res = _attempt_fix(
@@ -347,10 +441,48 @@ class QueryEngine:
                         sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
                         continue
 
+                    # 4a-2. OPT-09：JOIN 扇出统计膨胀检测（最多自动提示修正 1 次；二次仍同或超限则非阻断告警放行）
+                    if self.enable_fanout_guard and guard_res.statement.find(exp.Join) is not None:
+                        fanout_warnings = check_join_fanout(
+                            guard_res.statement,
+                            relations=self._relations or (),
+                            profiles=profiles_map or None,
+                        )
+                        if fanout_warnings:
+                            warning_msg = "; ".join(fanout_warnings)
+                            if not fanout_retried and attempt < max_retries:
+                                fanout_retried = True
+                                prev_sql = sql
+                                prev_guard = guard_res
+                                prev_norm = normalize_sql_for_compare(sql)
+                                next_sql, next_guard, err_res = _attempt_fix(
+                                    sql, warning_msg, attempt
+                                )
+                                if err_res is not None:
+                                    logger.warning("JOIN 扇出修正未生效，保留原 SQL 附带告警执行: %s", warning_msg)
+                                    sql = prev_sql
+                                    guard_res = prev_guard
+                                    result["sql"] = prev_sql
+                                    result["error"] = None
+                                    result["error_code"] = None
+                                    result["valid"] = True
+                                    result["fanout_warning"] = warning_msg
+                                elif normalize_sql_for_compare(next_sql or "") == prev_norm:
+                                    logger.warning("模型二次输出等价 JOIN SQL，非阻断放行并附带告警")
+                                    sql = prev_sql
+                                    guard_res = prev_guard
+                                    result["sql"] = prev_sql
+                                    result["fanout_warning"] = warning_msg
+                                else:
+                                    sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
+                                    continue
+                            else:
+                                result["fanout_warning"] = warning_msg
+
             # 4b. 执行 SQLite 查询
             start_time = time.time()
             try:
-                df = self.loader.execute_query(sql, allowed_tables=(self.table_name,))
+                df = self.loader.execute_query(sql, allowed_tables=self.table_names)
                 result["execution_time"] = round(time.time() - start_time, 3)
             except TimeoutError as e:
                 result["execution_time"] = round(time.time() - start_time, 3)
@@ -386,7 +518,12 @@ class QueryEngine:
                     probe_stmt = probe_guard.statement
                 if should_probe_empty_result(probe_stmt, df):
                     predicates = extract_filter_predicates(probe_stmt)  # type: ignore[arg-type]
-                    findings = probe_filters(self.loader, self.table_name, predicates)
+                    if len(self.table_names) == 1:
+                        findings = probe_filters(self.loader, self.table_name, predicates)
+                    else:
+                        findings = probe_filters_multi(
+                            self.loader, table_columns, probe_stmt, predicates  # type: ignore[arg-type]
+                        )
                     feedback = format_probe_feedback(findings)
                     if feedback:
                         probe_fallback = {
@@ -422,6 +559,10 @@ class QueryEngine:
 
         result["data"] = df
         result["row_count"] = len(df) if df is not None else 0
+        final_stmt = guard_res.statement if guard_res is not None else None
+        result["tables_used"] = _extract_tables_used(
+            str(result.get("sql") or ""), final_stmt, self.table_names
+        )
 
         # 6. 写入缓存（DataFrame 一并复制，避免缓存与调用方共享可变对象）
         if self.enable_cache:
@@ -485,6 +626,10 @@ class QueryEngine:
         # 数据已更换（同表覆盖或切表），旧缓存与画像缓存全部作废，防止命中过期结果
         self.clear_cache()
         self._table_profile = None
+        self._table_profiles.clear()
+        self._relations = None
+        if len(self.table_names) == 1 or self.table_name not in self.table_names:
+            self.table_names = (self.table_name,)
 
         logger.info("数据加载成功: %s", filepath)
         logger.info("表名: %s", info["table_name"])
@@ -494,6 +639,13 @@ class QueryEngine:
 
     def show_schema(self) -> str:
         """返回当前表结构文本（展示由调用方决定）"""
+        if len(self.table_names) > 1:
+            return self.loader.get_multi_table_schema_text(
+                self.table_names,
+                profiles=self._table_profiles or None,
+                relations=self._relations,
+                include_profile=self.enable_profile,
+            )
         return self.loader.get_schema_text(self.table_name)
 
     def quality_check(self) -> dict:
