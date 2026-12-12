@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -11,7 +12,13 @@ from eval.run_eval import (
     format_summary_table,
     load_benchmark,
     results_match,
+    results_match_bird_ex,
     run_mode,
+)
+from eval.seed_bird import (
+    _extract_nested_zips,
+    build_bird_benchmark,
+    extract_gold_tables,
 )
 from src.query_engine import QueryEngine
 from tests.test_query_engine import FakeLLM
@@ -182,3 +189,174 @@ class TestEvalRunnerPipeline:
         summary = format_summary_table(comp)
         assert "Execution Accuracy" in summary
         assert json.loads(json.dumps(comp))["enhanced"]["accuracy"] == 1.0
+
+
+class TestBirdBenchmarkSupport:
+    def test_results_match_bird_ex_set_semantics_and_tolerance(self):
+        gold = pd.DataFrame({"city": ["BJ", "BJ", "SH"], "val": [1.00001, 1.00002, 2.5]})
+        pred = pd.DataFrame({"c": ["SH", "BJ"], "v": [2.5, 1.00003]})
+        # 严格 multiset 要求行数一致，bird_ex 忽略重复行并做集合比对
+        assert results_match(gold, pred, order_sensitive=False) is False
+        assert results_match_bird_ex(gold, pred, tol=1e-4) is True
+
+        null_gold = pd.DataFrame({"x": [None, 1.0]})
+        null_pred = pd.DataFrame({"y": [1.0, float("nan")]})
+        assert results_match_bird_ex(null_gold, null_pred) is True
+
+        wrong_cols = pd.DataFrame({"c": ["SH", "BJ"], "v": [2.5, 1.0], "extra": [0, 0]})
+        assert results_match_bird_ex(gold, wrong_cols) is False
+
+    def test_seed_bird_extracts_tables_nested_zips_and_scopes(self, tmp_path):
+        extracted = extract_gold_tables(
+            "WITH cte AS (SELECT user_id FROM orders) "
+            "SELECT u.name, cte.user_id FROM users u JOIN cte ON u.id = cte.user_id JOIN payments p ON p.uid = u.id"
+        )
+        assert set(extracted) == {"users", "payments", "orders"}
+        assert "cte" not in [t.lower() for t in extracted]
+
+        # 构造带嵌套 zip 与 __MACOSX 干扰的模拟 BIRD 解压目录
+        extract_dir = tmp_path / "bird_extract"
+        db_dir = extract_dir / "dev_databases" / "shop"
+        db_dir.mkdir(parents=True)
+        nested_zip = extract_dir / "dev_databases.zip"
+        db_path = db_dir / "shop.sqlite"
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("CREATE TABLE users (user_id INTEGER PRIMARY KEY, city TEXT)")
+            conn.execute(
+                "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL)"
+            )
+            conn.executemany("INSERT INTO users VALUES (?, ?)", [(1, "BJ"), (2, "SH")])
+            conn.executemany("INSERT INTO orders VALUES (?, ?, ?)", [(10, 1, 50.0), (11, 2, 80.0)])
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 打包并测试 _extract_nested_zips 忽略 macOS stubs
+        inner_zip = tmp_path / "extra.zip"
+        with zipfile.ZipFile(inner_zip, "w") as zf:
+            zf.writestr("hello.txt", "world")
+        macosx_stub = extract_dir / "__MACOSX"
+        macosx_stub.mkdir()
+        (macosx_stub / "._dev_databases.zip").write_bytes(b"junk")
+        nested_zip.write_bytes(inner_zip.read_bytes())
+        _extract_nested_zips(extract_dir)
+        assert (extract_dir / "hello.txt").read_text(encoding="utf-8") == "world"
+
+        questions = [
+            {
+                "question_id": 1,
+                "db_id": "shop",
+                "question": "Total users?",
+                "evidence": "count all rows in users",
+                "SQL": "SELECT COUNT(*) FROM users",
+                "difficulty": "simple",
+            },
+            {
+                "question_id": 2,
+                "db_id": "shop",
+                "question": "Amount by city?",
+                "evidence": "",
+                "SQL": "SELECT u.city, SUM(o.amount) FROM orders o JOIN users u ON o.user_id = u.user_id GROUP BY u.city",
+                "difficulty": "moderate",
+            },
+        ]
+        (extract_dir / "dev.json").write_text(json.dumps(questions), encoding="utf-8")
+
+        single_cases = build_bird_benchmark(extract_dir, json_names=("dev.json",), scope="single_table")
+        assert len(single_cases) == 1
+        assert single_cases[0]["id"] == "bird_1"
+        assert single_cases[0]["table_names"] == ["users"]
+        assert single_cases[0]["glossary"][0]["definition"] == "count all rows in users"
+
+        full_cases = build_bird_benchmark(extract_dir, json_names=("dev.json",), scope="full")
+        assert len(full_cases) == 2
+        join_case = next(c for c in full_cases if c["id"] == "bird_2")
+        assert join_case["gold_table_count"] == 2
+        assert set(join_case["table_names"]) == {"orders", "users"}
+
+    def test_run_mode_bird_ex_multi_table_and_difficulty_summary(self, tmp_path):
+        db_path = str(tmp_path / "shop.sqlite")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE users (user_id INTEGER PRIMARY KEY, city TEXT)")
+            conn.execute(
+                "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL)"
+            )
+            conn.executemany("INSERT INTO users VALUES (?, ?)", [(1, "BJ"), (2, "SH")])
+            conn.executemany("INSERT INTO orders VALUES (?, ?, ?)", [(10, 1, 50.0), (11, 2, 80.0)])
+            conn.commit()
+        finally:
+            conn.close()
+
+        cases = [
+            {
+                "id": "bird_s",
+                "category": "bird_simple",
+                "difficulty": "simple",
+                "db_id": "shop",
+                "db_path": db_path,
+                "table_name": "users",
+                "table_names": ["orders", "users"],
+                "gold_table_count": 1,
+                "question": "Count users",
+                "gold_sql": "SELECT COUNT(*) FROM users",
+                "order_sensitive": False,
+                "unanswerable": False,
+                "expected_chart_hint": None,
+                "glossary": [],
+            },
+            {
+                "id": "bird_m",
+                "category": "bird_moderate",
+                "difficulty": "moderate",
+                "db_id": "shop",
+                "db_path": db_path,
+                "table_name": "orders",
+                "table_names": ["orders", "users"],
+                "gold_table_count": 2,
+                "question": "Total by city",
+                "gold_sql": "SELECT u.city, SUM(o.amount) FROM orders o JOIN users u ON o.user_id = u.user_id GROUP BY u.city",
+                "order_sensitive": False,
+                "unanswerable": False,
+                "expected_chart_hint": None,
+                "glossary": [{"term": "hint", "definition": "city from users", "sql_expr": ""}],
+            },
+        ]
+
+        def factory(mode: str, glossary_text: str) -> QueryEngine:
+            eng = QueryEngine(
+                db_path=db_path,
+                table_names=["orders", "users"],
+                enable_cache=False,
+                enable_log=False,
+                enable_profile=(mode == "enhanced"),
+                enable_sql_guard=(mode == "enhanced"),
+                enable_empty_probe=(mode == "enhanced"),
+                enable_fanout_guard=(mode == "enhanced"),
+                glossary_text=glossary_text or None,
+            )
+
+            class ScriptedBirdLLM(FakeLLM):
+                def generate_sql(self, question, schema_text, glossary_text=None):
+                    if "Count" in question:
+                        return "SELECT COUNT(*) FROM users"
+                    if mode == "baseline":
+                        return "SELECT city, SUM(amount) FROM orders GROUP BY city"
+                    return "SELECT u.city, SUM(o.amount) FROM orders o JOIN users u ON o.user_id = u.user_id GROUP BY u.city"
+
+            eng.llm = ScriptedBirdLLM()
+            return eng
+
+        base = run_mode("baseline", cases, engine_factory=factory, scoring="bird_ex")
+        enh = run_mode("enhanced", cases, engine_factory=factory, scoring="bird_ex")
+        comp = compare_reports(base, enh)
+        assert base["passed"] == 1
+        assert enh["passed"] == 2
+        assert enh["by_difficulty"]["moderate"]["passed"] == 1
+        assert enh["by_table_scope"]["multi_table"]["passed"] == 1
+        summary = format_summary_table(comp)
+        assert "scoring=bird_ex" in summary
+        assert "按难度对比" in summary
+        assert "单表 vs 多表 JOIN 对比" in summary

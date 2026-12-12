@@ -319,7 +319,7 @@ class DataLoader:
         """
         info = self.validate_table_name(table_name)
         cursor = self.conn.cursor()
-        cursor.execute(f"PRAGMA table_info({info})")
+        cursor.execute(f'PRAGMA table_info("{info}")')
         columns = cursor.fetchall()
 
         col_info = []

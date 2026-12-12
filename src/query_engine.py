@@ -654,7 +654,7 @@ class QueryEngine:
         # 复用 DataLoader 的统一表名白名单校验，不绕过核心库防护
         table_name = self.loader.validate_table_name(self.table_name)
         df = self.loader.execute_query(
-            f"SELECT * FROM {table_name} LIMIT 10000", allowed_tables=(table_name,)
+            f'SELECT * FROM "{table_name}" LIMIT 10000', allowed_tables=(table_name,)
         )
         self.cleaner.print_quality_report(df)
         return self.cleaner.quality_report(df)

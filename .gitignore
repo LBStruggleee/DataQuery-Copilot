@@ -10,6 +10,7 @@ data/*.db
 output/*.png
 output/*.txt
 eval/reports/
+eval/datasets/bird/
 logs/
 .venv/
 venv/

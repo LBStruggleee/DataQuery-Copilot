@@ -1,6 +1,6 @@
 # DataQuery-Copilot 优化技术方案（Engineering Spec）
 
-> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）与 **Phase 3（OPT-08 ~ OPT-11 全栈多表升级）**已全部实现并通过全量测试；下一步可直接开展 BIRD 权威基准验收（§3.6.3）；Phase 4（OPT-07 MCP）可选待定
+> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）、**Phase 3（OPT-08 ~ OPT-11 全栈多表升级）**及 **BIRD 公开基准最终权威验收（§3.6.3）**已全部实现并完成实测；Phase 4（OPT-07 MCP）按需待定
 > **受众**：代码实现 Agent 与工程维护者
 > **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
 > **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
@@ -23,16 +23,16 @@
 | **Phase 2 (P1)** | **OPT-06** Execution Accuracy 离线评测基准 | ✅ 已完成 | `eval/datasets/orders_bench.json`（36 题 / 6 类）、`eval/run_eval.py`（`results_match` 与双臂对照）、`eval/README.md`、`tests/test_eval_runner.py` |
 | **Phase 3 (P1)** | **OPT-08** 多表数据接入、显式外键与隐式关联发现 | ✅ 已完成 | Commit `f7252c3`（3A）：`src/data_loader.py`（`list_user_tables`、`get_foreign_keys`、`load_excel_all_sheets`、`get_multi_table_schema_text`）、`src/relation_inferrer.py`（`TableRelation`、`infer_table_relations`） |
 | **Phase 3 (P1)** | **OPT-09** 多表查询引擎、多表探针与 JOIN 扇出保护 | ✅ 已完成 | Commit `f7252c3`（3A）：`src/query_engine.py`（`table_names`/`tables_used`/`fanout_warning`）、`src/empty_probe.py`（`probe_filters_multi`）、`src/fanout_guard.py`（`check_join_fanout`）、`tests/test_multi_table.py` |
-| **Phase 3 (P1)** | **OPT-10** 多表 API v1、多 Sheet/`.sqlite` 导入与关系管理 | ✅ 已完成 | Milestone 3B：`api/datasets.py`（`dataset_relations`、`group_id`、`register_batch_import`、`replace_relations`）、`api/models.py`、`api/services.py`、`api/main.py`、tests/test_multi_table_api.py |
-| **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ✅ 已完成 | Milestone 3B：`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`apiV1/*`（`vitest` 29 passed + `vite build` 通过） |
+| **Phase 3 (P1)** | **OPT-10** 多表 API v1、多 Sheet/`.sqlite` 导入与关系管理 | ✅ 已完成 | Commit `35407a7`（3B）：`api/datasets.py`（`dataset_relations`、`group_id`、`register_batch_import`、`replace_relations`）、`api/models.py`、`api/services.py`、`api/main.py`、`tests/test_multi_table_api.py` |
+| **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ✅ 已完成 | Commit `35407a7`（3B）：`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`apiV1/*`（`vitest` 29 passed + `vite build` 通过） |
 | **Phase 4 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.11 节（按需开放，可复用多表引擎） |
-| **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ⏳ 待实施 | 见第 3.6.3 节（对齐 `NVIDIA/auto-ontology-eval` 的 BIRD SQLite 基准，作为项目最终权威验收测试） |
+| **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ✅ 已完成 | `eval/seed_bird.py`（Dev 1,531 题 / 11 库）、`eval/run_eval.py`（`--scoring bird_ex`）、`tests/test_eval_runner.py`；30 题双臂实测 `43.3% -> 56.7%`（`+13.3pp`，0 退化） |
 
 ### 0.2 当前验证基线与本地测试环境
 
 - **运行时依赖**：已安装 `sqlglot==30.40.0`（已在 `pyproject.toml` 和 `requirements.txt` 声明 `sqlglot>=25.0.0`）。
 - **测试状态**：
-  - 后端：`python -m pytest tests/ -q` → **340 passed**（Phase 3A 新增 `tests/test_multi_table.py` 7 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py`）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 340。
+  - 后端：`python -m pytest tests/ -q` → **344 passed**（Phase 3A 新增 `tests/test_multi_table.py` 8 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 扩充至 8 个用例）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 344。
   - 前端：`vitest run` → **29 passed**，`tsc --noEmit` 与 `vite build` 通过。
   - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 1 ~ Phase 3 全部新增与改造模块。
 - **本地测试 `.env`（严禁提交/推送）**：根目录已建立 `.env`（位于 `.gitignore` 第 1 行），配置 OpenAI 兼容测试入口 `LLM_BASE_URL=https://discovery-api.intern-ai.org.cn/v1`，常用测试模型 `Sage-S2.1-Flash`。
@@ -56,6 +56,12 @@
   - Baseline：`25/36 (69.4%)` | `false_empty=3 (10.0%)` | `retries=0` | `avg=16.669s` | `chart=13/14`（`basic_agg` 6/6、`filtered_query` 6/6、`temporal_trend` 6/6、`enum_mismatch` 1/6、`glossary_metric` 0/6、`unanswerable` 6/6）
   - Enhanced：**`35/36 (97.2%)`** | `false_empty=0 (0.0%)` | `retries=1` | `probed=1` | `avg=8.465s` | `chart=14/14`（`basic_agg` 6/6、`filtered_query` 5/6、`temporal_trend` 6/6、`enum_mismatch` 6/6、`glossary_metric` 6/6、`unanswerable` 6/6）
   - `Fixed=11`（`q_enum_01`~`q_enum_05`、`q_glossary_01`~`q_glossary_06`），`Regressed=1`（`q_filter_06`“2024年海外地区有多少笔订单？”）：`q_enum_05`（平板电脑）由 OPT-03 探针采样后自动改写为 `LIKE '%平板%'` 命中；`q_filter_06` 模型看到 OPT-01 枚举中无`'海外'`后主动触发 `-- UNANSWERABLE:`，后续若需让“缺失枚举值查询”返回 `0` 而非拒答，可在 Prompt 规则 5 补充区分“缺失列/指标”与“值不存在于现有列枚举中”。
+- **Round 5（Final Acceptance — 官方 BIRD Dev 公开基准，`--scoring bird_ex --per-difficulty 10`，30 题跨 11 个原生 SQLite 库，输出于 gitignore `eval/reports/bird_final.json`）**：
+  - 数据集：`eval/seed_bird.py --split dev --scope full` 拉取并验证官方 BIRD Dev 共 **1,531 题**（单表 363 题 / 多表 JOIN 1,168 题，跨库轮询抽取 `simple`/`moderate`/`challenging` 各 10 题，含 8 道单表与 22 道多表 JOIN）。
+  - Baseline：`13/30 (43.3%)` | `false_empty=3 (10.0%)` | `SQL_REJECTED=1` | `avg=32.599s`（`simple` 6/10、`moderate` 5/10、`challenging` 2/10；`single_table` 3/8、`multi_table` 10/22）
+  - Enhanced：**`17/30 (56.7%)`** | **`false_empty=0 (0.0%)`** | **`SQL_REJECTED=0`** | `fanout_warning=0` | `avg=24.816s`（`-23.9%`）（`simple` **7/10**、`moderate` 5/10、`challenging` **5/10**；`single_table` **4/8**、`multi_table` **13/22**）
+  - Delta：**Accuracy `+13.3pp`**、**FalseEmpty `-10.0pp`**、`Fixed=4 (bird_1028, bird_880, bird_1161, bird_531)`、**`Regressed=0`**（例如 `thrombosis_prediction` 中 Baseline 盲猜 `Admission = 'YES'` 假空，Enhanced 靠 OPT-01 样本值直接写对 `'+'`；`formula_1` 13 表场景 Baseline 触发 `SQL_REJECTED`，Enhanced 依托多表 Schema 与 `RELATIONS:` 写出正确三表关联公式）。
+  - **额外发现并修复**：BIRD `financial` 库包含 SQL 保留字表名 `order`，暴露了 `src/data_loader.py`（`PRAGMA table_info`）与 `src/query_engine.py`（`quality_check`）未加双引号的隐患；已统一用双引号转义并新增回归单测，全部 11 个 BIRD 库离线 Profiling + 关联推断均无异常通过。
 
 ### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
@@ -577,13 +583,13 @@ class TableRelation:
 | Create | `eval/README.md`、`eval/datasets/orders_bench.json`、`eval/run_eval.py`、`tests/test_glossary.py`、`tests/test_eval_runner.py` | Glossary CRUD 与上限校验；`-- UNANSWERABLE:` 识别与 422 映射；确定性结果集比对（顺序无关/浮点容差） |
 | Modify | `src/llm_client.py`、`src/query_engine.py`、`src/sql_guard.py`、`src/empty_probe.py`、`src/visualizer.py`、`api/datasets.py`、`api/main.py`、`api/models.py`、`api/services.py`、`api/errors.py` | System Prompt 无硬编码 `orders`；分号尾随注释放行；探针降级兜底与日期范围探测；`YYYY-MM` / `YYYY-MM-DD` 识别为 `line`；多列纯文本不误判 `bar` |
 
-### Phase 3（P1 — 已完成，3A Commit `f7252c3` + 3B 全栈联调）：全栈多表升级（OPT-08 ~ OPT-11）
+### Phase 3（P1 — 已完成，Commit `f7252c3` + `35407a7`）：全栈多表升级（OPT-08 ~ OPT-11）
 - **Milestone 3A（后端多表引擎，Commit `f7252c3` — 已完成）**：
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `src/relation_inferrer.py`、`src/fanout_guard.py`、`tests/test_multi_table.py` | `PRAGMA foreign_key_list` 与隐式同名/`_id` 关联推断（`1:1`/`N:1`/`M:N`）；多表 `allowed_tables` 白名单与跨表列名路由；`1:N` `SUM(amount)` JOIN 扇出拦截与 CTE 改写自愈 |
 | Modify | `src/data_loader.py`、`src/query_engine.py`、`src/empty_probe.py` | `list_user_tables` 过滤系统表；`load_excel_all_sheets`；`probe_filters_multi` 按别名路由物理表；单表构造/缓存 100% 向后兼容 |
-- **Milestone 3B（多表 API v1 与 React 工作台）**：
+- **Milestone 3B（多表 API v1 与 React 工作台，Commit `35407a7` — 已完成）**：
 | 类型 | 文件 | 核心测试点（`tests/` & `frontend/`） |
 | :--- | :--- | :--- |
 | Modify (API) | `api/datasets.py`、`api/models.py`、`api/services.py`、`api/main.py`、`tests/test_multi_table_api.py` | `dataset_relations` DDL；多 Sheet `.xlsx` 与 `.sqlite`（魔数/系统表/配额/视图隔离）批量导入；`datasets: list[str]` 联查兼容旧 `dataset`；`/workspace/schema` 与 `/relations` CRUD 校验 |
@@ -594,7 +600,7 @@ class TableRelation:
 | :--- | :--- | :--- |
 | Create | `mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`、`tests/test_mcp_server.py` | 4 个只读工具响应结构；数据集隔离；超 100 行截断；无写操作暴露 |
 
-### 最终权威验收（Final Benchmark — 待实施）：BIRD 公开基准（对齐 `NVIDIA/auto-ontology-eval`）
+### 最终权威验收（Final Benchmark — 已完成）：BIRD 公开基准（对齐 `NVIDIA/auto-ontology-eval`）
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `eval/seed_bird.py`（产出 `eval/datasets/bird/bench.json`，不入库） | 单表/多表全量筛选；`evidence -> glossary` 转换；多库抽样参数 |

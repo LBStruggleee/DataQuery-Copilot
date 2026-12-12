@@ -25,14 +25,20 @@ python -m eval.run_eval --mode compare --dataset eval/datasets/orders_bench.json
 
 # 按分类快速抽测（每类前 2 题，共 12 题）
 python -m eval.run_eval --mode compare --model Sage-S2.1-Flash --per-category 2 --out eval/reports/quick.json
+
+# BIRD 公开 SQLite 权威基准（单表 + 多表 JOIN，数据存放在 gitignore 的 eval/datasets/bird/）
+python -m eval.seed_bird --split dev --scope full --out eval/datasets/bird/bench.json
+python -m eval.run_eval --mode compare --scoring bird_ex --model Sage-S2.1-Flash --dataset eval/datasets/bird/bench.json --per-difficulty 10 --out eval/reports/bird_final.json
 ```
 
 ## 判定规则
 
-- `results_match(gold_df, pred_df, order_sensitive, tol=1e-4)`：
+- `--scoring strict`（默认，`results_match`）：
   - 行列维度必须一致；
   - 忽略列别名差异，按列位置逐格比对；
   - `None` / `NaN` 互相等价；
   - 浮点数容差 `abs(a - b) <= 1e-4`；
   - `order_sensitive=false` 时按无序 multiset 语义对比。
-- 报告产物默认保存至 `eval/reports/`（已加入 `.gitignore`，不提交仓库）。
+- `--scoring bird_ex`（BIRD 官方 Execution Accuracy，对齐 `NVIDIA/auto-ontology-eval`）：
+  - 集合语义 `set(gold_rows) == set(pred_rows)`（忽略行序并去重行），保留 `1e-4` 浮点容差与 `None/NaN` 等价。
+- 题库原始下载文件与报告产物（`eval/datasets/bird/`、`eval/reports/`）均已加入 `.gitignore`，不提交仓库。

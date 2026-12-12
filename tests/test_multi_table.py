@@ -366,3 +366,22 @@ def test_query_engine_multi_table_join_fanout_and_probe(tmp_path, monkeypatch):
         assert "白名单" in res5["error"]
     finally:
         eng.close()
+
+
+def test_reserved_keyword_table_name_quoted(tmp_path):
+    """回归：BIRD financial 库含 SQLite 保留字表名 `order`，PRAGMA 与采样查询需引号转义。"""
+    db = str(tmp_path / "reserved.db")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute('CREATE TABLE "order" (order_id INTEGER PRIMARY KEY, amount REAL)')
+        conn.executemany('INSERT INTO "order" VALUES (?, ?)', [(1, 12.5), (2, 25.0)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    with DataLoader(db) as loader:
+        info = loader.get_table_info("order")
+        assert [c["name"] for c in info["columns"]] == ["order_id", "amount"]
+        prof = loader.profile_table("order")
+        assert prof["row_count"] == 2
+

@@ -27,6 +27,7 @@ import pandas as pd
 
 from src.data_loader import DataLoader
 from src.query_engine import QueryEngine
+from src.relation_inferrer import infer_table_relations
 from src.visualizer import Visualizer
 
 DEFAULT_DATASET_PATH = "eval/datasets/orders_bench.json"
@@ -121,6 +122,46 @@ def results_match(
     return True
 
 
+def results_match_bird_ex(
+    gold_df: pd.DataFrame | None,
+    pred_df: pd.DataFrame | None,
+    tol: float = 1e-4,
+) -> bool:
+    """BIRD 官方 EX 集合判定：忽略行序并按行集合去重（set(gold) == set(pred)），保留浮点容差。"""
+    if gold_df is None or pred_df is None:
+        return gold_df is None and pred_df is None
+    if gold_df.shape[1] != pred_df.shape[1]:
+        return False
+    if gold_df.shape[0] == 0 or pred_df.shape[0] == 0:
+        return gold_df.shape[0] == pred_df.shape[0]
+
+    gold_rows = [list(row) for row in gold_df.itertuples(index=False, name=None)]
+    pred_rows = [list(row) for row in pred_df.itertuples(index=False, name=None)]
+
+    gold_keys = {_row_sort_key(r) for r in gold_rows}
+    pred_keys = {_row_sort_key(r) for r in pred_rows}
+    if gold_keys == pred_keys:
+        return True
+
+    def _dedup_rows(rows: list[list[Any]]) -> list[list[Any]]:
+        uniq: list[list[Any]] = []
+        for row in rows:
+            if not any(_rows_equal(row, existing, tol=tol) for existing in uniq):
+                uniq.append(row)
+        return uniq
+
+    if len(gold_rows) <= 500 and len(pred_rows) <= 500:
+        gold_uniq = _dedup_rows(gold_rows)
+        pred_uniq = _dedup_rows(pred_rows)
+        if len(gold_uniq) != len(pred_uniq):
+            return False
+        return all(
+            any(_rows_equal(g_row, p_row, tol=tol) for p_row in pred_uniq)
+            for g_row in gold_uniq
+        )
+    return False
+
+
 def format_case_glossary(glossary_items: Sequence[dict[str, Any]]) -> str:
     """将评测题目附带的业务口径字典格式化为 QueryEngine 可接收文本。"""
     lines: list[str] = []
@@ -140,8 +181,11 @@ def load_benchmark(
     categories: Sequence[str] | None = None,
     per_category: int | None = None,
     limit: int | None = None,
+    difficulties: Sequence[str] | None = None,
+    per_difficulty: int | None = None,
+    db_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """加载评测题库并按类别/配额/上限筛选。"""
+    """加载评测题库并按类别/难度/数据库/配额筛选。"""
     raw = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise TypeError(f"评测数据集格式错误，应为 JSON 数组: {dataset_path}")
@@ -150,6 +194,14 @@ def load_benchmark(
     if categories:
         allowed = set(categories)
         items = [c for c in items if c.get("category") in allowed]
+
+    if difficulties:
+        allowed_diff = {d.lower() for d in difficulties}
+        items = [c for c in items if str(c.get("difficulty") or "").lower() in allowed_diff]
+
+    if db_ids:
+        allowed_dbs = {d.lower() for d in db_ids}
+        items = [c for c in items if str(c.get("db_id") or "").lower() in allowed_dbs]
 
     if per_category is not None and per_category > 0:
         buckets: dict[str, int] = defaultdict(int)
@@ -161,34 +213,67 @@ def load_benchmark(
                 buckets[cat] += 1
         items = filtered
 
+    if per_difficulty is not None and per_difficulty > 0:
+        diff_buckets: dict[str, int] = defaultdict(int)
+        filtered_diff: list[dict[str, Any]] = []
+        for item in items:
+            diff = str(item.get("difficulty") or "unknown")
+            if diff_buckets[diff] < per_difficulty:
+                filtered_diff.append(item)
+                diff_buckets[diff] += 1
+        items = filtered_diff
+
     if limit is not None and limit > 0:
         items = items[:limit]
 
     return items
 
 
-def _build_default_engine_factory(
-    db_path: str, table_name: str, model: str | None = None
-) -> Callable[[str, str], QueryEngine]:
-    """创建真实 QueryEngine 工厂；支持按 mode 与题目 glossary 装配。"""
+def _resolve_case_tables(case: dict[str, Any], default_table: str) -> list[str]:
+    raw_list = case.get("table_names")
+    if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+        cleaned = [str(t).strip() for t in raw_list if str(t).strip()]
+        if cleaned:
+            return cleaned
+    single = str(case.get("table_name") or "").strip()
+    return [single or default_table]
 
-    def factory(mode: str, glossary_text: str) -> QueryEngine:
-        is_enhanced = mode == "enhanced"
-        engine = QueryEngine(
-            db_path=db_path,
-            table_name=table_name,
-            enable_cache=False,
-            enable_log=False,
-            enable_profile=is_enhanced,
-            enable_sql_guard=is_enhanced,
-            enable_empty_probe=is_enhanced,
-            glossary_text=(glossary_text or None) if is_enhanced else None,
-        )
-        if model:
-            engine.llm.model = model
-        return engine
 
-    return factory
+def _build_multi_engine(
+    mode: str,
+    db_path: str,
+    table_names: Sequence[str],
+    glossary_text: str,
+    model: str | None = None,
+    table_profiles: dict[str, dict[str, Any]] | None = None,
+    relations: Sequence[Any] | None = None,
+) -> QueryEngine:
+    is_enhanced = mode == "enhanced"
+    kwargs: dict[str, Any] = {
+        "db_path": db_path,
+        "table_name": table_names[0],
+        "enable_cache": False,
+        "enable_log": False,
+        "enable_profile": is_enhanced,
+        "enable_sql_guard": is_enhanced,
+        "enable_empty_probe": is_enhanced,
+        "enable_fanout_guard": is_enhanced,
+        "glossary_text": (glossary_text or None) if is_enhanced else None,
+    }
+    if len(table_names) > 1:
+        kwargs["table_names"] = list(table_names)
+        if is_enhanced:
+            kwargs["table_profiles"] = table_profiles or {}
+            kwargs["relations"] = list(relations) if relations is not None else None
+        else:
+            kwargs["relations"] = []
+    elif table_profiles and table_names[0] in table_profiles and is_enhanced:
+        kwargs["table_profile"] = table_profiles[table_names[0]]
+
+    engine = QueryEngine(**kwargs)
+    if model:
+        engine.llm.model = model
+    return engine
 
 
 def _is_false_empty(pred_df: pd.DataFrame | None, gold_df: pd.DataFrame | None) -> bool:
@@ -209,12 +294,18 @@ def evaluate_case(
     loader: DataLoader,
     engine: QueryEngine,
     table_name: str = DEFAULT_TABLE,
+    table_names: Sequence[str] | None = None,
+    scoring: str = "strict",
 ) -> dict[str, Any]:
-    """评测单个题目：返回通过状态、耗时、重试、探针与图表检测对比。"""
+    """评测单个题目：返回通过状态、耗时、重试、探针、多表范围与图表检测对比。"""
+    if scoring not in {"strict", "bird_ex"}:
+        raise ValueError(f"不支持的评分规则: {scoring}")
+
+    allowed_tbls = tuple(table_names) if table_names else (table_name,)
     expect_unanswerable = bool(case.get("unanswerable", False))
     gold_df: pd.DataFrame | None = None
     if not expect_unanswerable:
-        gold_df = loader.execute_query(case["gold_sql"], allowed_tables=(table_name,))
+        gold_df = loader.execute_query(case["gold_sql"], allowed_tables=allowed_tbls)
 
     t0 = time.perf_counter()
     res = engine.ask(case["question"], clean_result=False, max_retries=2)
@@ -230,14 +321,15 @@ def evaluate_case(
         passed = err_code == "UNANSWERABLE_QUESTION"
         false_empty = False
     else:
-        passed = bool(
-            err_msg is None
-            and results_match(
+        if scoring == "bird_ex":
+            matched = results_match_bird_ex(gold_df, pred_df)
+        else:
+            matched = results_match(
                 gold_df,
                 pred_df,
                 order_sensitive=bool(case.get("order_sensitive", False)),
             )
-        )
+        passed = bool(err_msg is None and matched)
         false_empty = (not passed) and (err_msg is None) and _is_false_empty(pred_df, gold_df)
         expected_chart = case.get("expected_chart_hint")
         if expected_chart is not None:
@@ -247,9 +339,15 @@ def evaluate_case(
             else:
                 chart_match = False
 
+    gold_tbl_cnt = int(case.get("gold_table_count") or (len(allowed_tbls) if len(allowed_tbls) > 1 else 1))
+    table_scope = "multi_table" if gold_tbl_cnt >= 2 else "single_table"
+
     return {
         "id": case["id"],
         "category": case["category"],
+        "difficulty": case.get("difficulty"),
+        "db_id": case.get("db_id"),
+        "table_scope": table_scope,
         "question": case["question"],
         "unanswerable": expect_unanswerable,
         "passed": passed,
@@ -259,11 +357,32 @@ def evaluate_case(
         "pred_sql": res.get("sql", ""),
         "retries": int(res.get("retries", 0) or 0),
         "probed": bool(res.get("probed", False)),
+        "tables_used": list(res.get("tables_used") or []),
+        "fanout_warning": res.get("fanout_warning"),
         "latency_s": elapsed,
         "expected_chart_hint": case.get("expected_chart_hint"),
         "chart_hint": chart_hint,
         "chart_match": chart_match,
     }
+
+
+def _aggregate_bucket_stats(records: Sequence[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+    buckets: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        val = rec.get(key)
+        if not val:
+            continue
+        bucket = buckets.setdefault(
+            str(val), {"total": 0, "passed": 0, "false_empty": 0, "accuracy": 0.0}
+        )
+        bucket["total"] += 1
+        if rec["passed"]:
+            bucket["passed"] += 1
+        if rec["false_empty"]:
+            bucket["false_empty"] += 1
+    for bucket in buckets.values():
+        bucket["accuracy"] = round(bucket["passed"] / bucket["total"], 4) if bucket["total"] else 0.0
+    return buckets
 
 
 def run_mode(
@@ -273,27 +392,84 @@ def run_mode(
     table_name: str = DEFAULT_TABLE,
     model: str | None = None,
     engine_factory: Callable[[str, str], QueryEngine] | None = None,
+    scoring: str = "strict",
 ) -> dict[str, Any]:
-    """在指定模式（baseline / enhanced）下跑完整批题目并汇总分项指标。"""
+    """在指定模式（baseline / enhanced）下跑完整批题目并汇总多维度分项指标。"""
     if mode not in {"baseline", "enhanced"}:
         raise ValueError(f"不支持的评测模式: {mode}")
+    if scoring not in {"strict", "bird_ex"}:
+        raise ValueError(f"不支持的评分规则: {scoring}")
 
-    factory = engine_factory or _build_default_engine_factory(db_path, table_name, model=model)
     records: list[dict[str, Any]] = []
-    cached_engines: dict[str, QueryEngine] = {}
+    loaders: dict[str, DataLoader] = {}
+    cached_engines: dict[tuple[str, tuple[str, ...], str], QueryEngine] = {}
+    meta_cache: dict[tuple[str, tuple[str, ...]], tuple[dict[str, dict[str, Any]], list[Any]]] = {}
 
-    with DataLoader(db_path) as loader:
-        try:
-            for case in cases:
-                glossary_text = format_case_glossary(case.get("glossary") or [])
-                key = glossary_text if mode == "enhanced" else ""
-                if key not in cached_engines:
-                    cached_engines[key] = factory(mode, key)
-                rec = evaluate_case(case, loader, cached_engines[key], table_name=table_name)
-                records.append(rec)
-        finally:
-            for eng in cached_engines.values():
-                eng.close()
+    try:
+        total_cases = len(cases)
+        for idx, case in enumerate(cases, 1):
+            case_db = str(case.get("db_path") or db_path)
+            case_tables = _resolve_case_tables(case, table_name)
+            tables_key = tuple(case_tables)
+
+            if case_db not in loaders:
+                loaders[case_db] = DataLoader(case_db, max_rows=5000, query_timeout=10.0)
+            loader = loaders[case_db]
+
+            glossary_text = format_case_glossary(case.get("glossary") or [])
+            glossary_key = glossary_text if mode == "enhanced" else ""
+            eng_cache_key = (
+                ("", (), glossary_key)
+                if engine_factory is not None
+                else (case_db, tables_key, glossary_key)
+            )
+            if eng_cache_key not in cached_engines:
+                if engine_factory is not None:
+                    cached_engines[eng_cache_key] = engine_factory(mode, glossary_key)
+                else:
+                    profiles_map: dict[str, dict[str, Any]] = {}
+                    relations: list[Any] = []
+                    if mode == "enhanced":
+                        meta_key = (case_db, tables_key)
+                        if meta_key not in meta_cache:
+                            for tbl in case_tables:
+                                profiles_map[tbl] = loader.profile_table(tbl)
+                            if len(case_tables) > 1:
+                                relations = infer_table_relations(
+                                    loader, case_tables, profiles=profiles_map
+                                )
+                            meta_cache[meta_key] = (profiles_map, relations)
+                        profiles_map, relations = meta_cache[meta_key]
+                    cached_engines[eng_cache_key] = _build_multi_engine(
+                        mode=mode,
+                        db_path=case_db,
+                        table_names=case_tables,
+                        glossary_text=glossary_key,
+                        model=model,
+                        table_profiles=profiles_map,
+                        relations=relations,
+                    )
+
+            rec = evaluate_case(
+                case,
+                loader,
+                cached_engines[eng_cache_key],
+                table_name=case_tables[0],
+                table_names=case_tables,
+                scoring=scoring,
+            )
+            records.append(rec)
+            if total_cases >= 15 and idx % 5 == 0:
+                print(
+                    f"[{mode}] 进度 {idx}/{total_cases} | 当前累计通过 {sum(1 for r in records if r['passed'])}/{idx}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    finally:
+        for eng in cached_engines.values():
+            eng.close()
+        for dl in loaders.values():
+            dl.close()
 
     total = len(records)
     passed_count = sum(1 for r in records if r["passed"])
@@ -302,27 +478,20 @@ def run_mode(
     chart_checks = [r for r in records if r["chart_match"] is not None]
     chart_passed = sum(1 for r in chart_checks if r["chart_match"])
 
-    by_category: dict[str, dict[str, Any]] = {}
-    for rec in records:
-        cat = str(rec["category"])
-        bucket = by_category.setdefault(
-            cat, {"total": 0, "passed": 0, "false_empty": 0, "accuracy": 0.0}
-        )
-        bucket["total"] += 1
-        if rec["passed"]:
-            bucket["passed"] += 1
-        if rec["false_empty"]:
-            bucket["false_empty"] += 1
-    for bucket in by_category.values():
-        bucket["accuracy"] = round(bucket["passed"] / bucket["total"], 4) if bucket["total"] else 0.0
+    by_category = _aggregate_bucket_stats(records, "category")
+    by_difficulty = _aggregate_bucket_stats(records, "difficulty")
+    by_table_scope = _aggregate_bucket_stats(records, "table_scope")
 
     return {
         "mode": mode,
+        "scoring": scoring,
         "total": total,
         "passed": passed_count,
         "accuracy": round(passed_count / total, 4) if total else 0.0,
         "false_empty_count": false_empty_count,
         "false_empty_rate": round(false_empty_count / len(answerable), 4) if answerable else 0.0,
+        "sql_rejected_count": sum(1 for r in records if r["error_code"] == "SQL_REJECTED"),
+        "fanout_warning_count": sum(1 for r in records if r.get("fanout_warning")),
         "total_retries": sum(r["retries"] for r in records),
         "avg_retries": round(sum(r["retries"] for r in records) / total, 3) if total else 0.0,
         "probed_count": sum(1 for r in records if r["probed"]),
@@ -331,6 +500,8 @@ def run_mode(
         "chart_passed": chart_passed,
         "chart_accuracy": round(chart_passed / len(chart_checks), 4) if chart_checks else 1.0,
         "by_category": by_category,
+        "by_difficulty": by_difficulty,
+        "by_table_scope": by_table_scope,
         "results": records,
     }
 
@@ -366,16 +537,19 @@ def format_summary_table(payload: dict[str, Any]) -> str:
     if "baseline" in payload and "enhanced" in payload:
         b = payload["baseline"]
         e = payload["enhanced"]
+        scoring = e.get("scoring", "strict")
         lines = [
-            "=== DataQuery-Copilot Execution Accuracy 对照报告 ===",
+            f"=== DataQuery-Copilot Execution Accuracy 对照报告 (scoring={scoring}) ===",
             (
                 f"Baseline : {b['passed']}/{b['total']} ({b['accuracy']*100:.1f}%) | "
                 f"假空: {b['false_empty_count']} ({b['false_empty_rate']*100:.1f}%) | "
+                f"SQL拒绝: {b.get('sql_rejected_count', 0)} | "
                 f"均耗时: {b['avg_latency_s']}s | 重试: {b['total_retries']} | 图表: {b['chart_passed']}/{b['chart_total']}"
             ),
             (
                 f"Enhanced : {e['passed']}/{e['total']} ({e['accuracy']*100:.1f}%) | "
                 f"假空: {e['false_empty_count']} ({e['false_empty_rate']*100:.1f}%) | "
+                f"SQL拒绝: {e.get('sql_rejected_count', 0)} | 扇出告警: {e.get('fanout_warning_count', 0)} | "
                 f"均耗时: {e['avg_latency_s']}s | 重试: {e['total_retries']} | 探针: {e['probed_count']} | 图表: {e['chart_passed']}/{e['chart_total']}"
             ),
             f"Delta    : Accuracy {payload['accuracy_delta']*100:+.1f}pp | FalseEmpty {payload['false_empty_delta']*100:+.1f}pp",
@@ -389,20 +563,38 @@ def format_summary_table(payload: dict[str, Any]) -> str:
             lines.append(
                 f"  - {cat:16s}: {bc['passed']}/{bc['total']} -> {ec['passed']}/{ec['total']}"
             )
+        if b.get("by_difficulty") or e.get("by_difficulty"):
+            lines.append("\n按难度对比:")
+            for diff in ("simple", "moderate", "challenging", "unknown"):
+                if diff in b.get("by_difficulty", {}) or diff in e.get("by_difficulty", {}):
+                    bd = b.get("by_difficulty", {}).get(diff, {"passed": 0, "total": 0})
+                    ed = e.get("by_difficulty", {}).get(diff, {"passed": 0, "total": 0})
+                    lines.append(f"  - {diff:16s}: {bd['passed']}/{bd['total']} -> {ed['passed']}/{ed['total']}")
+        if b.get("by_table_scope") or e.get("by_table_scope"):
+            lines.append("\n单表 vs 多表 JOIN 对比:")
+            for scope_k in ("single_table", "multi_table"):
+                if scope_k in b.get("by_table_scope", {}) or scope_k in e.get("by_table_scope", {}):
+                    bs = b.get("by_table_scope", {}).get(scope_k, {"passed": 0, "total": 0})
+                    es = e.get("by_table_scope", {}).get(scope_k, {"passed": 0, "total": 0})
+                    lines.append(f"  - {scope_k:16s}: {bs['passed']}/{bs['total']} -> {es['passed']}/{es['total']}")
         lines.append(f"\nFixed ({len(payload['fixed'])}): {[item['id'] for item in payload['fixed']]}")
         lines.append(f"Regressed ({len(payload['regressed'])}): {[item['id'] for item in payload['regressed']]}")
         return "\n".join(lines)
 
     r = payload
     lines = [
-        f"=== DataQuery-Copilot Execution Accuracy ({r['mode']}) ===",
+        f"=== DataQuery-Copilot Execution Accuracy ({r['mode']}, scoring={r.get('scoring', 'strict')}) ===",
         (
             f"Total    : {r['passed']}/{r['total']} ({r['accuracy']*100:.1f}%) | "
-            f"假空: {r['false_empty_count']} | 均耗时: {r['avg_latency_s']}s | 图表: {r['chart_passed']}/{r['chart_total']}"
+            f"假空: {r['false_empty_count']} | SQL拒绝: {r.get('sql_rejected_count', 0)} | "
+            f"均耗时: {r['avg_latency_s']}s | 图表: {r['chart_passed']}/{r['chart_total']}"
         ),
     ]
     for cat, bucket in r["by_category"].items():
         lines.append(f"  - {cat:16s}: {bucket['passed']}/{bucket['total']} ({bucket['accuracy']*100:.1f}%)")
+    if r.get("by_table_scope"):
+        for scope_k, bucket in r["by_table_scope"].items():
+            lines.append(f"  * {scope_k:16s}: {bucket['passed']}/{bucket['total']} ({bucket['accuracy']*100:.1f}%)")
     return "\n".join(lines)
 
 
@@ -414,12 +606,20 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="compare",
         help="评测模式：baseline / enhanced / compare（默认双臂对照）",
     )
+    parser.add_argument(
+        "--scoring",
+        choices=["strict", "bird_ex"],
+        default="strict",
+        help="结果判定模式：strict（multiset+顺序敏感）或 bird_ex（BIRD 官方集合等价）",
+    )
     parser.add_argument("--dataset", default=DEFAULT_DATASET_PATH, help="评测题库 JSON 路径")
-    parser.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite 数据库路径")
-    parser.add_argument("--table", default=DEFAULT_TABLE, help="目标表名")
+    parser.add_argument("--db", default=DEFAULT_DB_PATH, help="默认 SQLite 数据库路径")
+    parser.add_argument("--table", default=DEFAULT_TABLE, help="默认目标表名")
     parser.add_argument("--model", default=None, help="可选覆盖环境变量 MODEL_NAME")
     parser.add_argument("--category", action="append", default=None, help="仅运行指定分类（可多次指定）")
+    parser.add_argument("--db-id", action="append", default=None, help="仅运行指定 db_id（可多次指定）")
     parser.add_argument("--per-category", type=int, default=None, help="每个分类最多取前 N 题")
+    parser.add_argument("--per-difficulty", type=int, default=None, help="每个难度最多取前 N 题")
     parser.add_argument("--limit", type=int, default=None, help="最多运行前 N 题")
     parser.add_argument("--out", default=None, help="输出 JSON 报告路径")
     return parser.parse_args(argv)
@@ -437,17 +637,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         categories=args.category,
         per_category=args.per_category,
         limit=args.limit,
+        per_difficulty=args.per_difficulty,
+        db_ids=args.db_id,
     )
     if not cases:
         print("未筛选出任何评测题目。", file=sys.stderr)
         return 1
 
     if args.mode == "compare":
-        baseline = run_mode("baseline", cases, db_path=args.db, table_name=args.table, model=args.model)
-        enhanced = run_mode("enhanced", cases, db_path=args.db, table_name=args.table, model=args.model)
+        baseline = run_mode(
+            "baseline",
+            cases,
+            db_path=args.db,
+            table_name=args.table,
+            model=args.model,
+            scoring=args.scoring,
+        )
+        enhanced = run_mode(
+            "enhanced",
+            cases,
+            db_path=args.db,
+            table_name=args.table,
+            model=args.model,
+            scoring=args.scoring,
+        )
         payload: dict[str, Any] = compare_reports(baseline, enhanced)
     else:
-        payload = run_mode(args.mode, cases, db_path=args.db, table_name=args.table, model=args.model)
+        payload = run_mode(
+            args.mode,
+            cases,
+            db_path=args.db,
+            table_name=args.table,
+            model=args.model,
+            scoring=args.scoring,
+        )
 
     print(format_summary_table(payload))
 
