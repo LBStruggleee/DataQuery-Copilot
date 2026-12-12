@@ -1,6 +1,6 @@
 # DataQuery-Copilot 只读 MCP Server（OPT-07）
 
-通过标准 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 将本地 SQLite 单表与多表自然语言查数能力以**纯只读工具**形式开放给 Cursor、Claude Desktop、Antigravity 等支持 MCP 的 AI 客户端。
+通过标准 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 将本地 SQLite 单表与多表自然语言查数能力以**纯只读工具**形式开放给 Cursor、Claude Desktop、Antigravity 等支持 MCP 的 AI 客户端（同时兼容官方 Python SDK `mcp 2.x` 的 `MCPServer` 与 `mcp 1.x` 的 `FastMCP`）。
 
 ## 安装与启动
 

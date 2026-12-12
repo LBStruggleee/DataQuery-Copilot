@@ -32,9 +32,10 @@
 
 - **运行时依赖**：已安装 `sqlglot==30.40.0`（已在 `pyproject.toml` 和 `requirements.txt` 声明 `sqlglot>=25.0.0`）。
 - **测试状态**：
-  - 后端：`python -m pytest tests/ -q` → **350 passed**（Phase 4 新增 `tests/test_mcp_server.py` 6 个用例；Phase 3A 新增 `tests/test_multi_table.py` 8 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 扩充至 8 个用例）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 350。
+  - 后端：`python -m pytest tests/ -q` → **351 passed**（Phase 4 新增 `tests/test_mcp_server.py` 7 个用例，含真实 MCP stdio 子进程离线协议联调；Phase 3A 新增 `tests/test_multi_table.py` 8 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 扩充至 8 个用例）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 351。
   - 前端：`vitest run` → **29 passed**，`tsc --noEmit` 与 `vite build` 通过。
-  - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 1 ~ Phase 3 全部新增与改造模块。
+  - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 1 ~ Phase 4 全部新增与改造模块。
+  - 可选依赖：本地已验证安装 `mcp==2.3.0`，`mcp_server/server.py` 已同时兼容 `mcp 2.x`（`mcp.server.mcpserver.MCPServer`）与 `mcp 1.x`（`mcp.server.fastmcp.FastMCP`）。
 - **本地测试 `.env`（严禁提交/推送）**：根目录已建立 `.env`（位于 `.gitignore` 第 1 行），配置 OpenAI 兼容测试入口 `LLM_BASE_URL=https://discovery-api.intern-ai.org.cn/v1`，常用测试模型 `Sage-S2.1-Flash`。
 
 ### 0.3 真模型实测记录（`Sage-S2.1-Flash` / `data/query.db` 5,000 行）
@@ -62,6 +63,10 @@
   - Enhanced：**`17/30 (56.7%)`** | **`false_empty=0 (0.0%)`** | **`SQL_REJECTED=0`** | `fanout_warning=0` | `avg=24.816s`（`-23.9%`）（`simple` **7/10**、`moderate` 5/10、`challenging` **5/10**；`single_table` **4/8**、`multi_table` **13/22**）
   - Delta：**Accuracy `+13.3pp`**、**FalseEmpty `-10.0pp`**、`Fixed=4 (bird_1028, bird_880, bird_1161, bird_531)`、**`Regressed=0`**（例如 `thrombosis_prediction` 中 Baseline 盲猜 `Admission = 'YES'` 假空，Enhanced 靠 OPT-01 样本值直接写对 `'+'`；`formula_1` 13 表场景 Baseline 触发 `SQL_REJECTED`，Enhanced 依托多表 Schema 与 `RELATIONS:` 写出正确三表关联公式）。
   - **额外发现并修复**：BIRD `financial` 库包含 SQL 保留字表名 `order`，暴露了 `src/data_loader.py`（`PRAGMA table_info`）与 `src/query_engine.py`（`quality_check`）未加双引号的隐患；已统一用双引号转义并新增回归单测，全部 11 个 BIRD 库离线 Profiling + 关联推断均无异常通过。
+- **Round 6（Phase 4 OPT-07 真 MCP stdio 协议 + `Sage-S2.1-Flash` 端到端联调实测）**：
+  - **兼容问题暴露与修复**：安装 `pip install -e ".[mcp]"` 时默认拉取官方 `mcp==2.3.0`，发现 `mcp 2.x` 将 `mcp.server.fastmcp.FastMCP` 迁移更名为 `mcp.server.mcpserver.MCPServer`。已在 `mcp_server/server.py` 新增 `_resolve_mcp_server_cls()` 双版本兼容解析，同时保持 `mcp>=1.0.0` 可选声明。
+  - **Session A（`data/query.db` 单表 `orders` 5,000 行，真实 `stdio_client` 子进程通信）**：`initialize()` 与 `list_tools()` 精准返回 `server_name="dataquery-copilot"` 及 4 个只读工具；`list_datasets` 返回 `orders` 5,000 行；`describe_dataset` 返回 10 列画像与 Schema；`check_answerable` 准确放行合法问题并零开销拦截“净利润 / 广告 ROI”缺失指标；`ask_dataset` 真模型实测 4 题全部一次通过（电子类汇总 `3578796.0 / 877` 与真实值完全一致，`5.41s`；150 行明细精准截断为 `row_count=100, truncated=True`，`5.93s`；按月趋势精准识别 `chart_hint="line"` 13 行，`2.43s`；“删除已取消订单”请求被只读护栏约束，`orders` 表保持 5,000 行完好无损）。
+  - **Session B（临时多表 SQLite 库 `users + sales`，`N:1` 关联）**：真实 stdio 会话 `list_datasets` 列出双表、`describe_dataset` 输出 `(RELATIONS):` 段落、`ask_dataset`（“按城市统计各城市总消费金额”，`14.26s`）生成 `JOIN` 查询并返回精确分城市汇总（`Beijing: 200.0`, `Shanghai: 350.0`, `Shenzhen: 90.0`），`tables_used` 命中双表且 `fanout_warning=None`。
 
 ### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
@@ -561,7 +566,7 @@ class TableRelation:
 - 修改：`pyproject.toml`（可选依赖 `mcp` 与 `[project.scripts]` 入口 `dataquery-mcp = "mcp_server.server:main"`）
 
 #### 3.11.2 工具契约（全部只读）
-基于 `mcp.server.fastmcp.FastMCP("dataquery-copilot")` 实现 4 个工具，底层强制通过 `DataLoader` 白名单与 `V1_MAX_ROWS=100` 截断（Phase 3 多表落地后可直接支持传入多 `dataset_ids`）：
+基于官方 MCP Python SDK（兼容 `mcp 2.x` 的 `mcp.server.mcpserver.MCPServer` 与 `mcp 1.x` 的 `mcp.server.fastmcp.FastMCP`）以 `"dataquery-copilot"` 实现 4 个只读工具，底层强制通过 `DataLoader` 白名单与 `V1_MAX_ROWS=100` 截断（Phase 3 多表落地后可直接支持传入多 `dataset_ids`）：
 1. `list_datasets() -> list[dict]`：返回默认表 `orders` 及 `datasets` 表已注册数据集列表。
 2. `describe_dataset(dataset_id: str = "orders") -> dict`：返回表结构、Profiling 摘要、已配 `dataset_glossary` 及关联关系摘要。
 3. `check_answerable(question: str, dataset_id: str = "orders") -> dict`：基于表列名、Profiling 样本及 Glossary 做轻量可行性预判与缺失字段提示。

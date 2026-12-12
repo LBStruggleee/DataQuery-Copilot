@@ -1,9 +1,13 @@
 """Phase 4 只读 MCP Server 单元测试（OPT-07）。"""
 
+import asyncio
 import builtins
+import json
+import os
 import sqlite3
 import sys
 import types
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -247,11 +251,17 @@ def test_ask_dataset_multi_table_join(tmp_path, monkeypatch):
 def test_create_mcp_server_registers_exact_four_readonly_tools_and_handles_missing_dep(
     tmp_path, monkeypatch
 ):
+    # 清理已缓存的 mcp 模块引用，确保无论本地是否安装 mcp 都能隔离测试导入分支
+    def _clear_mcp_modules() -> None:
+        for mod_name in [m for m in list(sys.modules) if m == "mcp" or m.startswith("mcp.")]:
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
     # 1. 未安装可选 mcp 依赖时抛出清晰安装提示
+    _clear_mcp_modules()
     real_import = builtins.__import__
 
     def _block_mcp(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "mcp.server.fastmcp" or name.startswith("mcp."):
+        if name == "mcp" or name.startswith("mcp."):
             raise ImportError("No module named 'mcp'")
         return real_import(name, globals, locals, fromlist, level)
 
@@ -259,10 +269,10 @@ def test_create_mcp_server_registers_exact_four_readonly_tools_and_handles_missi
     with pytest.raises(RuntimeError, match="pip install"):
         create_mcp_server(db_path=str(tmp_path / "x.db"))
 
-    # 2. 注入假 FastMCP 验证仅注册约定 4 个只读工具且无任何写入/修改工具
+    # 2. 验证 mcp 2.x (mcp.server.mcpserver.MCPServer) 与 mcp 1.x (mcp.server.fastmcp.FastMCP) 双兼容
     monkeypatch.setattr(builtins, "__import__", real_import)
 
-    class FakeFastMCP:
+    class FakeMCPApp:
         def __init__(self, name: str):
             self.name = name
             self.tools: dict[str, dict] = {}
@@ -274,26 +284,134 @@ def test_create_mcp_server_registers_exact_four_readonly_tools_and_handles_missi
 
             return _decorator
 
-    fake_mcp_pkg = types.ModuleType("mcp")
-    fake_server_pkg = types.ModuleType("mcp.server")
-    fake_fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
-    fake_fastmcp_mod.FastMCP = FakeFastMCP  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "mcp", fake_mcp_pkg)
-    monkeypatch.setitem(sys.modules, "mcp.server", fake_server_pkg)
-    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fake_fastmcp_mod)
-
     db = str(tmp_path / "tool.db")
     _create_sample_orders_db(db, n_rows=5)
 
-    server = create_mcp_server(db_path=db)
-    assert server.name == "dataquery-copilot"
-    assert set(server.tools.keys()) == {
+    # 2a. mcp 2.x 路径 (MCPServer)
+    _clear_mcp_modules()
+    fake_mcp_pkg = types.ModuleType("mcp")
+    fake_server_pkg = types.ModuleType("mcp.server")
+    fake_mcpserver_mod = types.ModuleType("mcp.server.mcpserver")
+    fake_mcpserver_mod.MCPServer = FakeMCPApp  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", fake_server_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", fake_mcpserver_mod)
+
+    server_v2 = create_mcp_server(db_path=db)
+    assert server_v2.name == "dataquery-copilot"
+    assert set(server_v2.tools.keys()) == {
         "list_datasets",
         "describe_dataset",
         "check_answerable",
         "ask_dataset",
     }
-    listed = server.tools["list_datasets"]["fn"]()
+    listed = server_v2.tools["list_datasets"]["fn"]()
     assert listed[0]["id"] == "orders"
-    checked = server.tools["check_answerable"]["fn"](question="销售额是多少？")
+    checked = server_v2.tools["check_answerable"]["fn"](question="销售额是多少？")
     assert checked["answerable"] is True
+
+    # 2b. mcp 1.x 回退路径 (FastMCP)
+    _clear_mcp_modules()
+    fake_mcp_pkg_v1 = types.ModuleType("mcp")
+    fake_server_pkg_v1 = types.ModuleType("mcp.server")
+    fake_fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
+    fake_fastmcp_mod.FastMCP = FakeMCPApp  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp_pkg_v1)
+    monkeypatch.setitem(sys.modules, "mcp.server", fake_server_pkg_v1)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fake_fastmcp_mod)
+
+    server_v1 = create_mcp_server(db_path=db)
+    assert server_v1.name == "dataquery-copilot"
+    assert set(server_v1.tools.keys()) == {
+        "list_datasets",
+        "describe_dataset",
+        "check_answerable",
+        "ask_dataset",
+    }
+
+
+def _decode_mcp_tool_result(res):
+    is_err = getattr(res, "is_error", None)
+    if is_err is None:
+        is_err = getattr(res, "isError", False)
+    assert not is_err
+    sc = getattr(res, "structured_content", None)
+    if sc is None:
+        sc = getattr(res, "structuredContent", None)
+    if sc is not None:
+        if isinstance(sc, dict) and list(sc.keys()) == ["result"]:
+            return sc["result"]
+        return sc
+    texts = [
+        getattr(c, "text", "")
+        for c in (getattr(res, "content", None) or [])
+        if getattr(c, "text", None)
+    ]
+    if len(texts) == 1:
+        return json.loads(texts[0])
+    return [json.loads(t) for t in texts]
+
+
+def test_mcp_stdio_real_protocol_roundtrip(tmp_path):
+    """真实拉起 MCP Server 子进程通过 stdio 验证只读协议交互（全离线，零 LLM 调用）。"""
+    pytest.importorskip("mcp")
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    db = str(tmp_path / "stdio_e2e.db")
+    _create_sample_orders_db(db, n_rows=8)
+    extra_ds = register_upload(db, "customers.csv", b"user_id,city\nU1,Beijing\nU2,Shanghai\n")
+    repo_root = str(Path(__file__).resolve().parents[1])
+
+    async def _roundtrip():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "mcp_server.server", "--db", db, "--transport", "stdio"],
+            env={**os.environ, "PYTHONUTF8": "1"},
+            cwd=repo_root,
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                init_res = await session.initialize()
+                srv_info = getattr(init_res, "server_info", None) or getattr(
+                    init_res, "serverInfo", None
+                )
+                assert getattr(srv_info, "name", None) == "dataquery-copilot"
+
+                tools_res = await session.list_tools()
+                assert {t.name for t in tools_res.tools} == {
+                    "list_datasets",
+                    "describe_dataset",
+                    "check_answerable",
+                    "ask_dataset",
+                }
+
+                listed = _decode_mcp_tool_result(await session.call_tool("list_datasets", {}))
+                assert [d["id"] for d in listed] == ["orders", extra_ds["id"]]
+                assert listed[0]["rows"] == 8
+
+                desc = _decode_mcp_tool_result(
+                    await session.call_tool("describe_dataset", {"dataset_id": "orders"})
+                )
+                assert desc["datasets"][0]["row_count"] == 8
+                assert "category" in desc["schema_text"]
+
+                chk_ok = _decode_mcp_tool_result(
+                    await session.call_tool(
+                        "check_answerable",
+                        {"question": "统计各个category的amount总额", "dataset_id": "orders"},
+                    )
+                )
+                assert chk_ok["answerable"] is True
+
+                chk_no = _decode_mcp_tool_result(
+                    await session.call_tool(
+                        "check_answerable",
+                        {"question": "每个品类的净利润和广告ROI是多少？", "dataset_id": "orders"},
+                    )
+                )
+                assert chk_no["answerable"] is False
+                assert chk_no["missing_hints"]
+
+    asyncio.run(_roundtrip())

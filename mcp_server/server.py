@@ -1,6 +1,7 @@
 """只读 MCP Server（OPT-07）。
 
-基于 `mcp.server.fastmcp.FastMCP("dataquery-copilot")` 暴露 4 个纯只读工具：
+基于官方 MCP Python SDK（兼容 `mcp 2.x` 的 `MCPServer` 与 `mcp 1.x` 的 `FastMCP`）
+以 `"dataquery-copilot"` 暴露 4 个纯只读工具：
 1. `list_datasets`: 列出默认 `orders` 表及已注册数据集（支持多表组标识）
 2. `describe_dataset`: 返回表结构、Profiling 摘要、业务口径词典及表间关联关系
 3. `check_answerable`: 无 LLM 轻量化可行性预判与缺失概念提示
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 import sqlite3
@@ -443,16 +445,30 @@ def ask_dataset(
     }
 
 
-def create_mcp_server(db_path: str | None = None) -> Any:
-    """构建仅注册 4 个只读工具的 FastMCP Server 实例。"""
+def _resolve_mcp_server_cls() -> Any:
+    """兼容 mcp 2.x (`MCPServer`) 与 mcp 1.x (`FastMCP`)，未安装时给出安装指引。"""
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.mcpserver import MCPServer
+
+        return MCPServer
+    except ImportError:
+        pass
+    try:
+        fastmcp_mod = importlib.import_module("mcp.server.fastmcp")
+        fastmcp_cls = getattr(fastmcp_mod, "FastMCP", None)
+        if fastmcp_cls is not None:
+            return fastmcp_cls
     except ImportError as exc:
         raise RuntimeError(
             '未安装可选依赖 mcp，请先运行: pip install -e ".[mcp]"'
         ) from exc
+    raise RuntimeError('未安装可选依赖 mcp，请先运行: pip install -e ".[mcp]"')
 
-    mcp = FastMCP("dataquery-copilot")
+
+def create_mcp_server(db_path: str | None = None) -> Any:
+    """构建仅注册 4 个只读工具的 MCP Server 实例。"""
+    server_cls = _resolve_mcp_server_cls()
+    mcp = server_cls("dataquery-copilot")
 
     @mcp.tool(name="list_datasets", description="列出默认 orders 表及已注册数据集元信息（只读）")
     def _tool_list_datasets() -> list[dict[str, Any]]:
