@@ -22,6 +22,7 @@
 | **Phase 2 (P1)** | **OPT-05** 图表类型识别修复与趋势图增强 | ✅ 已完成 | `src/visualizer.py`（`_is_temporal_series`、`detect_chart_type` 数值列与行数校验、`line_chart` 稀疏 X 刻度）、`tests/test_visualizer.py` |
 | **Phase 2 (P1)** | **OPT-06** Execution Accuracy 离线评测基准 | ✅ 已完成 | `eval/datasets/orders_bench.json`（36 题 / 6 类）、`eval/run_eval.py`（`results_match` 与双臂对照）、`eval/README.md`、`tests/test_eval_runner.py` |
 | **Phase 3 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.7 节 |
+| **最终验收（Final Benchmark）** | **BIRD 单表权威子集评测**（OPT-06 扩展） | ⏳ 待实施 | 见第 3.6.3 节（对齐 `NVIDIA/auto-ontology-eval` 的 BIRD SQLite 基准，作为项目最终权威验收测试） |
 
 ### 0.2 当前验证基线与本地测试环境
 
@@ -374,6 +375,34 @@ class ProbeFinding:
   - `python -m eval.run_eval --mode compare --dataset eval/datasets/orders_bench.json --out eval/reports/latest.json`
   - `--mode baseline`（关闭 OPT-01~04）、`--mode enhanced`（全开）、`--mode compare`（双臂同模型对照并打印 Fixed / Regressed 题目清单与分项指标）。
 
+#### 3.6.3 最终权威验收基准：BIRD 单表 SQLite 子集（对齐 `NVIDIA/auto-ontology-eval`）
+
+为弥补自建题库在外部公信力上的局限，对齐 `NVIDIA/auto-ontology-eval` 官方接入的 5 套公开评测集选型结论，引入 **BIRD（NeurIPS'23）官方 SQLite Dev 子集**作为本项目的最终权威验收测试：
+
+- **基准选型对比（源自 `NVIDIA/auto-ontology-eval`）**：
+  - **BIRD（选定）**：1,534 题（Dev）/ 500 题（Mini-Dev）、11 个真实业务原生 SQLite 库；官方 Dev 包托管于阿里云北京 OSS（`bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip`），国内下载稳定；题目自带 `evidence`（天然映射 OPT-04 `glossary`）与真实缩写/脏数据（直击 OPT-01 画像与 OPT-03 空结果探针）。
+  - **FDABench-Lite**：169 题 / 15 个 SQLite 库，需拉取 ~9 GB BIRD Train 与 Google Drive 易限流，且多为复杂多表分析（暂不作为主验收）。
+  - **Wide World Importers（41 题 / Postgres）**、**BEAVER（100 题 / MySQL）**、**BIRD-Interact（300~600 题 / 多轮交互 Postgres）**：底层引擎与多表/多轮范式均不匹配当前单轮单表 SQLite 引擎，排除。
+
+- **数据隔离与拉取脚本规格（`eval/seed_bird_single_table.py`）**：
+  - 将官方包下载并解压至 `eval/datasets/bird/`；**强制在 `.gitignore` 追加 `eval/datasets/bird/`**，严禁将三方题库或 `.sqlite` 库文件提交仓库。
+  - 解析官方 `dev.json`（1,534 题）或 `mini_dev_sqlite.json`（500 题），使用 `sqlglot.parse_one(sql, read="sqlite")` 剔除 `exp.CTE` 别名后统计物理 `exp.Table` 数量，**仅筛选 `len(tables) == 1` 的纯单表题**，并在对应 `.sqlite` 库试跑 `gold_sql` 过滤异常题。
+  - 若 `evidence` 非空，自动转为 OPT-04 词典条目：`[{"term": "业务口径说明 (BIRD evidence)", "definition": evidence, "sql_expr": ""}]`。
+  - 每道题保留 `db_path`、`table_name`、`db_id`、`difficulty`（`simple` / `moderate` / `challenging`）字段，输出标准化题库 `eval/datasets/bird/single_table_bench.json`。
+  - 支持参数：`--split {dev,mini-dev}`、`--per-difficulty N`、`--limit N`。
+
+- **评测运行器多库/多表与 BIRD EX 规则扩展（`eval/run_eval.py`）**：
+  - **题目级多库/多表路由**：支持读取每题可选字段 `db_path` 与 `table_name`（缺省回退 CLI `--db` / `--table`，100% 向后兼容 `orders_bench.json`），按 `(db_path, table_name, glossary_text)` 缓存并复用 `QueryEngine` 与只读 `DataLoader`。
+  - **官方 BIRD EX 判定模式**：新增 `--scoring {strict,bird_ex}`（默认 `strict` 保持 `orders_bench.json` 的顺序与 multiset 校验；`bird_ex` 对齐 `NVIDIA/auto-ontology-eval` 与 BIRD 官方 Execution Accuracy 规则：`set(gold_rows) == set(pred_rows)`，忽略行序并去重行，保留 `1e-4` 浮点容差与 `None/NaN` 等价）。
+  - **多维度汇总输出**：除按 `category` 外，存在 `difficulty` / `db_id` 时同步打印按难度（`simple` / `moderate` / `challenging`）与分库统计表，输出 Baseline vs Enhanced EX 差值、假空率、均耗时及 `Fixed` / `Regressed` 清单。
+
+- **最终验收命令与关注指标**：
+  ```powershell
+  python -m eval.seed_bird_single_table --split dev
+  python -m eval.run_eval --mode compare --scoring bird_ex --dataset eval/datasets/bird/single_table_bench.json --per-difficulty 20 --out eval/reports/bird_final.json
+  ```
+  - 关注标准：`Enhanced` 在官方 `bird_ex` 规则下相对 `Baseline` 取得稳定正增益；假空率显著降低；`SQL_REJECTED` 对合法单表查询保持 **0 误杀**。
+
 ---
 
 ### OPT-07（P2，可选）：只读 MCP Server 能力开放
@@ -409,6 +438,12 @@ class ProbeFinding:
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`、`tests/test_mcp_server.py` | 4 个只读工具响应结构；数据集隔离；超 100 行截断；无写操作暴露 |
+
+### 最终权威验收（Final Benchmark — 待实施）：BIRD 单表子集（对齐 `NVIDIA/auto-ontology-eval`）
+| 类型 | 文件 | 核心测试点（`tests/`） |
+| :--- | :--- | :--- |
+| Create | `eval/seed_bird_single_table.py`（产出 `eval/datasets/bird/single_table_bench.json`，不入库） | `sqlglot` 单表过滤正确性（排除 CTE 别名、排除多表 JOIN）；`evidence -> glossary` 转换；抽样参数 |
+| Modify | `eval/run_eval.py`、`.gitignore`（追加 `eval/datasets/bird/`）、`tests/test_eval_runner.py` | 题目级 `db_path`/`table_name` 路由；`--scoring bird_ex` 集合等价与 `1e-4` 容差；按难度汇总统计 |
 
 ### 每阶段交付验收命令（Windows PowerShell）
 ```powershell
