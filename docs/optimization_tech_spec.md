@@ -1,6 +1,6 @@
 # DataQuery-Copilot 优化技术方案（Engineering Spec）
 
-> **状态**：Phase 1（OPT-01 ~ OPT-03）与 Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）已完成；Phase 3（OPT-07）待定
+> **状态**：Phase 1（OPT-01 ~ OPT-03）与 Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）已完成；Phase 3（OPT-08 ~ OPT-11 全栈多表升级）规划完成待实施；Phase 4（OPT-07 MCP）可选待定
 > **受众**：代码实现 Agent 与工程维护者
 > **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
 > **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
@@ -21,8 +21,12 @@
 | **Phase 2 (P1)** | **OPT-04** Prompt 精简 + `dataset_glossary` | ✅ 已完成 | `src/llm_client.py`（`LLM_API_KEY`/`LLM_BASE_URL`、无硬编码 Prompt、`GLOSSARY` 与 `-- UNANSWERABLE:`）、`src/query_engine.py`、`api/datasets.py`、`api/errors.py`、`api/models.py`、`api/services.py`、`api/main.py` |
 | **Phase 2 (P1)** | **OPT-05** 图表类型识别修复与趋势图增强 | ✅ 已完成 | `src/visualizer.py`（`_is_temporal_series`、`detect_chart_type` 数值列与行数校验、`line_chart` 稀疏 X 刻度）、`tests/test_visualizer.py` |
 | **Phase 2 (P1)** | **OPT-06** Execution Accuracy 离线评测基准 | ✅ 已完成 | `eval/datasets/orders_bench.json`（36 题 / 6 类）、`eval/run_eval.py`（`results_match` 与双臂对照）、`eval/README.md`、`tests/test_eval_runner.py` |
-| **Phase 3 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.7 节 |
-| **最终验收（Final Benchmark）** | **BIRD 单表权威子集评测**（OPT-06 扩展） | ⏳ 待实施 | 见第 3.6.3 节（对齐 `NVIDIA/auto-ontology-eval` 的 BIRD SQLite 基准，作为项目最终权威验收测试） |
+| **Phase 3 (P1)** | **OPT-08** 多表数据接入、显式外键与隐式关联发现 | ⏳ 待实施 | 见第 3.7 节（`src/data_loader.py`、`src/relation_inferrer.py`） |
+| **Phase 3 (P1)** | **OPT-09** 多表查询引擎、多表探针与 JOIN 扇出保护 | ⏳ 待实施 | 见第 3.8 节（`src/query_engine.py`、`src/empty_probe.py`、`src/fanout_guard.py`） |
+| **Phase 3 (P1)** | **OPT-10** 多表 API v1、多 Sheet/`.sqlite` 导入与关系管理 | ⏳ 待实施 | 见第 3.9 节（`api/datasets.py`、`api/models.py`、`api/services.py`、`api/main.py`） |
+| **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ⏳ 待实施 | 见第 3.10 节（`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`apiV1/*`） |
+| **Phase 4 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.11 节（按需开放，可复用多表引擎） |
+| **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ⏳ 待实施 | 见第 3.6.3 节（对齐 `NVIDIA/auto-ontology-eval` 的 BIRD SQLite 基准，作为项目最终权威验收测试） |
 
 ### 0.2 当前验证基线与本地测试环境
 
@@ -375,48 +379,187 @@ class ProbeFinding:
   - `python -m eval.run_eval --mode compare --dataset eval/datasets/orders_bench.json --out eval/reports/latest.json`
   - `--mode baseline`（关闭 OPT-01~04）、`--mode enhanced`（全开）、`--mode compare`（双臂同模型对照并打印 Fixed / Regressed 题目清单与分项指标）。
 
-#### 3.6.3 最终权威验收基准：BIRD 单表 SQLite 子集（对齐 `NVIDIA/auto-ontology-eval`）
+#### 3.6.3 最终权威验收基准：BIRD 公开 SQLite 基准（单表 + 多表 JOIN，对齐 `NVIDIA/auto-ontology-eval`）
 
-为弥补自建题库在外部公信力上的局限，对齐 `NVIDIA/auto-ontology-eval` 官方接入的 5 套公开评测集选型结论，引入 **BIRD（NeurIPS'23）官方 SQLite Dev 子集**作为本项目的最终权威验收测试：
+为弥补自建题库在外部公信力上的局限，对齐 `NVIDIA/auto-ontology-eval` 官方接入的 5 套公开评测集选型结论，引入 **BIRD（NeurIPS'23）官方 SQLite 基准**作为本项目的最终权威验收测试。在 Phase 3 多表能力落地后，不再局限于单表子集，可直接评估 **BIRD Mini-Dev（500 题，11 库，单表 + 多表 JOIN 全量）** 或全量 Dev（1,534 题）：
 
 - **基准选型对比（源自 `NVIDIA/auto-ontology-eval`）**：
-  - **BIRD（选定）**：1,534 题（Dev）/ 500 题（Mini-Dev）、11 个真实业务原生 SQLite 库；官方 Dev 包托管于阿里云北京 OSS（`bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip`），国内下载稳定；题目自带 `evidence`（天然映射 OPT-04 `glossary`）与真实缩写/脏数据（直击 OPT-01 画像与 OPT-03 空结果探针）。
-  - **FDABench-Lite**：169 题 / 15 个 SQLite 库，需拉取 ~9 GB BIRD Train 与 Google Drive 易限流，且多为复杂多表分析（暂不作为主验收）。
-  - **Wide World Importers（41 题 / Postgres）**、**BEAVER（100 题 / MySQL）**、**BIRD-Interact（300~600 题 / 多轮交互 Postgres）**：底层引擎与多表/多轮范式均不匹配当前单轮单表 SQLite 引擎，排除。
+  - **BIRD（选定）**：1,534 题（Dev）/ 500 题（Mini-Dev）、11 个真实业务原生 SQLite 库；官方 Dev 包托管于阿里云北京 OSS（`bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip`），国内下载稳定；题目自带 `evidence`（天然映射 OPT-04 `glossary`）与真实缩写/脏数据（直击 OPT-01 画像与 OPT-03 空结果探针），且涵盖 `1~4` 表 JOIN 与子查询。
+  - **FDABench-Lite**：169 题 / 15 个 SQLite 库，需拉取 ~9 GB BIRD Train 与 Google Drive 易限流，暂不作为主验收。
+  - **Wide World Importers（41 题 / Postgres）**、**BEAVER（100 题 / MySQL）**、**BIRD-Interact（300~600 题 / 多轮交互 Postgres）**：底层引擎或交互范式与轻量 SQLite 单轮链路不一致，排除。
 
-- **数据隔离与拉取脚本规格（`eval/seed_bird_single_table.py`）**：
+- **数据隔离与拉取脚本规格（`eval/seed_bird.py`）**：
   - 将官方包下载并解压至 `eval/datasets/bird/`；**强制在 `.gitignore` 追加 `eval/datasets/bird/`**，严禁将三方题库或 `.sqlite` 库文件提交仓库。
-  - 解析官方 `dev.json`（1,534 题）或 `mini_dev_sqlite.json`（500 题），使用 `sqlglot.parse_one(sql, read="sqlite")` 剔除 `exp.CTE` 别名后统计物理 `exp.Table` 数量，**仅筛选 `len(tables) == 1` 的纯单表题**，并在对应 `.sqlite` 库试跑 `gold_sql` 过滤异常题。
+  - 解析官方 `dev.json`（1,534 题）或 `mini_dev_sqlite.json`（500 题），自动识别每条 `gold_sql` 涉及的物理 `exp.Table` 列表 `table_names`（剔除 `exp.CTE` 别名），支持 `--scope {single_table,full}`（`single_table` 仅留 1 张表；`full` 保留该库全量或所涉物理表，覆盖单表 + 多表 JOIN）；并在对应 `.sqlite` 库试跑 `gold_sql` 过滤异常题。
   - 若 `evidence` 非空，自动转为 OPT-04 词典条目：`[{"term": "业务口径说明 (BIRD evidence)", "definition": evidence, "sql_expr": ""}]`。
-  - 每道题保留 `db_path`、`table_name`、`db_id`、`difficulty`（`simple` / `moderate` / `challenging`）字段，输出标准化题库 `eval/datasets/bird/single_table_bench.json`。
-  - 支持参数：`--split {dev,mini-dev}`、`--per-difficulty N`、`--limit N`。
+  - 每道题保留 `db_path`、`table_names`（向后兼容单表 `table_name`）、`db_id`、`difficulty`（`simple` / `moderate` / `challenging`）字段，输出标准化题库 `eval/datasets/bird/bench.json`（或 `single_table_bench.json`）。
+  - 支持参数：`--split {dev,mini-dev}`、`--scope {single_table,full}`、`--per-difficulty N`、`--limit N`。
 
 - **评测运行器多库/多表与 BIRD EX 规则扩展（`eval/run_eval.py`）**：
-  - **题目级多库/多表路由**：支持读取每题可选字段 `db_path` 与 `table_name`（缺省回退 CLI `--db` / `--table`，100% 向后兼容 `orders_bench.json`），按 `(db_path, table_name, glossary_text)` 缓存并复用 `QueryEngine` 与只读 `DataLoader`。
+  - **题目级多库/多表路由**：支持读取每题可选字段 `db_path`、`table_name` 与 `table_names: list[str]`（缺省回退 CLI `--db` / `--table`，100% 向后兼容 `orders_bench.json`），按 `(db_path, tuple(table_names), glossary_text)` 缓存并复用多表 `QueryEngine` 与只读 `DataLoader`。
   - **官方 BIRD EX 判定模式**：新增 `--scoring {strict,bird_ex}`（默认 `strict` 保持 `orders_bench.json` 的顺序与 multiset 校验；`bird_ex` 对齐 `NVIDIA/auto-ontology-eval` 与 BIRD 官方 Execution Accuracy 规则：`set(gold_rows) == set(pred_rows)`，忽略行序并去重行，保留 `1e-4` 浮点容差与 `None/NaN` 等价）。
-  - **多维度汇总输出**：除按 `category` 外，存在 `difficulty` / `db_id` 时同步打印按难度（`simple` / `moderate` / `challenging`）与分库统计表，输出 Baseline vs Enhanced EX 差值、假空率、均耗时及 `Fixed` / `Regressed` 清单。
+  - **多维度汇总输出**：除按 `category` 外，存在 `difficulty` / `db_id` / `table_count` 时同步打印按难度（`simple` / `moderate` / `challenging`）与“单表 vs 多表 JOIN”分层对比表，输出 Baseline vs Enhanced EX 差值、假空率、均耗时及 `Fixed` / `Regressed` 清单。
 
 - **最终验收命令与关注指标**：
   ```powershell
-  python -m eval.seed_bird_single_table --split dev
-  python -m eval.run_eval --mode compare --scoring bird_ex --dataset eval/datasets/bird/single_table_bench.json --per-difficulty 20 --out eval/reports/bird_final.json
+  # Phase 3 多表落地后：完整 BIRD Mini-Dev（单表 + 多表 JOIN）权威验收
+  python -m eval.seed_bird --split mini-dev --scope full
+  python -m eval.run_eval --mode compare --scoring bird_ex --dataset eval/datasets/bird/bench.json --per-difficulty 20 --out eval/reports/bird_final.json
   ```
-  - 关注标准：`Enhanced` 在官方 `bird_ex` 规则下相对 `Baseline` 取得稳定正增益；假空率显著降低；`SQL_REJECTED` 对合法单表查询保持 **0 误杀**。
+  - 关注标准：`Enhanced` 在官方 `bird_ex` 规则下相对 `Baseline` 在单表与多表 JOIN 题上均取得稳定正增益；假空率与 JOIN 扇出膨胀显著降低；`SQL_REJECTED` 对合法多表 `SELECT` 保持 **0 误杀**。
 
 ---
 
-### OPT-07（P2，可选）：只读 MCP Server 能力开放
+### OPT-08（Phase 3 / P1）：多表数据接入、显式外键与隐式关联关系发现
 
-#### 3.7.1 针对文件
+#### 3.7.1 针对文件与范围
+- 修改：`src/data_loader.py`
+- 新增：`src/relation_inferrer.py`
+
+#### 3.7.2 `DataLoader` 多表能力扩展（`src/data_loader.py`）
+- **`list_user_tables(self) -> list[str]`**：查询 `sqlite_master WHERE type='table'`，严格过滤内部与系统表前缀 `sqlite_%` 以及平台管理表 `{"api_keys", "datasets", "dataset_glossary", "dataset_relations"}`，按表名排序返回业务表清单。
+- **`get_foreign_keys(self, table_name: str) -> list[dict[str, str]]`**：校验表名后执行 `PRAGMA foreign_key_list("{table}")`，返回显式外键结构 `{"from_table": table_name, "from_col": ..., "to_table": ..., "to_col": ...}`。
+- **`load_excel_all_sheets(self, filepath: str, table_prefix: str = "") -> list[dict[str, Any]]`**：读取 `.xlsx` 所有工作表（`pd.read_excel(filepath, sheet_name=None)`），按安全标识符清洗每个 Sheet 表名、调用 `optimize_dataframe_dtypes(df)` 后批量写入 SQLite，并返回每张表元信息。
+- **`get_multi_table_schema_text(self, table_names: Sequence[str], profiles: Mapping[str, dict[str, Any]] | None = None, relations: Sequence[dict[str, Any]] | None = None, include_profile: bool | None = None) -> str`**：
+  - 逐表调用 `get_schema_text(tbl, include_profile=..., profile=...)`；当 `len(table_names) >= 4` 时单列枚举上限缩减至 `4`，总列数 `> 60` 时对枚举样本进一步裁剪为 `2` 并保留唯一性/外键标记 `[PK/UNIQUE]`，防止多表 Prompt 上下文膨胀；
+  - 末尾追加 `表间关联关系 (RELATIONS):` 段落（格式：`- orders.user_id -> users.user_id [N:1, 置信度 0.95]`；`relations` 为空时省略）。
+
+#### 3.7.3 关联关系推断引擎（`src/relation_inferrer.py`）
+```python
+@dataclass(frozen=True)
+class TableRelation:
+    left_table: str
+    left_col: str
+    right_table: str
+    right_col: str
+    cardinality: Literal["1:1", "N:1", "1:N", "M:N"]
+    source: Literal["fk", "inferred", "manual"]
+    confidence: float  # fk=1.0, inferred=0.6~0.95, manual=1.0
+```
+- **`infer_table_relations(loader: DataLoader, table_names: Sequence[str], profiles: Mapping[str, dict[str, Any]] | None = None) -> list[TableRelation]`**：
+  1. **显式外键优先**：遍历每张表的 `get_foreign_keys()`，直接生成 `source="fk", confidence=1.0` 关系；结合双方列 `is_unique`（或默认主表侧唯一）判定 `"N:1"` / `"1:1"`。
+  2. **隐式键自动推断（针对无 FK 的 CSV/多 Sheet Excel）**：在未建立显式外键的任意两表 `(A, B)` 间配对列名，满足全部条件则候选命中：
+     - 列名语义匹配：同名列（如 `user_id == user_id`），或 `<singular(B)>_id` ↔ `id`（排除泛用名 `name`/`status`/`type`/`remark`/`created_at`/`updated_at` 等非关联列）；
+     - SQLite 类型大类兼容（同属整数、同属文本，排除整数配浮点/日期配数字）；
+     - 至少一侧列在 Profiling 中满足 `is_unique=True`（或采样交集覆盖率 `|S_A ∩ S_B| / min(|S_A|, |S_B|) >= 0.3`）。
+  3. **基数推断**：双侧 `is_unique=True` → `"1:1"`；仅左侧唯一 → `"1:N"`；仅右侧唯一 → `"N:1"`；两侧均非唯一 → `"M:N"`。所有 SQL 采样探测强制走 `allowed_tables=tuple(table_names)`。
+
+---
+
+### OPT-09（Phase 3 / P1）：多表查询引擎、多表空结果探针与 JOIN 扇出保护
+
+#### 3.8.1 针对文件与范围
+- 修改：`src/query_engine.py`、`src/empty_probe.py`
+- 新增：`src/fanout_guard.py`
+
+#### 3.8.2 `QueryEngine` 多表兼容扩展（`src/query_engine.py`）
+- **向后兼容构造函数**：新增可选参数：
+  - `table_names: Sequence[str] | None = None`（默认 `None` 时退化为 `(self.table_name,)`；传入多表时逐个通过 `loader.validate_table_name()` 校验，并将 `self.table_names: tuple[str, ...]` 设为主集合、`self.table_name = self.table_names[0]`）；
+  - `table_profiles: Mapping[str, dict[str, Any]] | None = None`；
+  - `relations: Sequence[dict[str, Any]] | None = None`；
+  - `enable_fanout_guard: Optional[bool] = None`（读环境变量 `DQC_FANOUT_GUARD_ENABLED != "0"`，默认开启）。
+- **核心链路改造**：
+  - Schema 构造：单表仍走 `self.loader.get_schema_text(...)`，多表走 `self.loader.get_multi_table_schema_text(self.table_names, ...)`（`self.relations` 为空时按需调用 `infer_table_relations` 并缓存于实例）。
+  - 安全校验与执行窗口：`table_columns = {tbl: cols for tbl in self.table_names}`；`check_schema_names(..., allowed_tables=self.table_names)`；`execute_query(..., allowed_tables=self.table_names)`。
+  - 缓存键兼容：单表保持 `f"{self.table_name}::{q}"`（无 glossary 时不变），多表键前缀使用 `f"{'|'.join(sorted(self.table_names))}::{q}"`。
+  - 结果字典追加可选字段 `"tables_used": list[str]`（从终版 `sqlglot` AST 提取实际引用的物理表名）与 `"fanout_warning": Optional[str]`。
+
+#### 3.8.3 多表空结果探针路由（`src/empty_probe.py`）
+- 保留原单表 `probe_filters()` 签名不变，新增 `probe_filters_multi(loader: DataLoader, table_columns: Mapping[str, Sequence[str]], statement: exp.Expr, predicates: list[dict[str, Any]]) -> list[ProbeFinding]`：
+  - 从 `statement.find_all(exp.Table)` 构建 `{表别名或表名小写: 物理表名}` 映射；
+  - 提取谓词时额外记录可选字段 `"qualifier": Optional[str]`；
+  - 限定列（如 `u.city = '北京'`）按 `qualifier` 精准路由至物理表 `users` 执行单列试探；
+  - 非限定列先在所有涉及物理表的列集合中检索：仅当恰好归属唯一一张物理表时探测，多表同名重名列或跨表计算表达式保守跳过。
+
+#### 3.8.4 JOIN 扇出统计膨胀防护（`src/fanout_guard.py`）
+> 移植 `NVIDIA/auto-ontology` 的 `fanout.py` 确定性思想：拦截多表 `JOIN` 把“一”侧度量行复制 N 份后直接 `SUM/AVG/COUNT` 导致的静默翻倍错误。
+- **接口**：`check_join_fanout(statement: exp.Expr, relations: Sequence[TableRelation | dict], profiles: Mapping[str, dict[str, Any]] | None = None) -> list[str]`：
+  1. 若查询不含 `exp.Join` 或不含聚合节点（`exp.Sum` / `exp.Avg` / 非 `DISTINCT` 的 `exp.Count`），直接返回 `[]`（零开销放行）。
+  2. 分析每个 `JOIN` 边两侧连接列是否满足“唯一键约束”（来自 `relations` 基数或 OPT-01 `is_unique=True`）：当主/度量表与明细表以 `1:N` 或 `M:N` 方式展开时，标记“一”侧表（及 `M:N` 双方）为 **行膨胀风险表（expanded tables）**。
+  3. 检查最外层或同作用域中 `SUM(col)` / `AVG(col)` / `COUNT(col)`（未带 `DISTINCT`）引用的 `col` 是否归属于 **expanded tables**（未经过子查询/CTE 预先 `GROUP BY` 降维）：
+     - 若命中，返回可读修复建议（例如：`检测到 JOIN 扇出膨胀风险：orders 与 order_items 为 1:N 关系，直接对 orders.amount 求 SUM 会导致金额重复累计；请先在 CTE/子查询中按关联键对一侧聚合，或改用 COUNT(DISTINCT ...)`）。
+- **`QueryEngine.ask()` 集成与收敛策略**：
+  - 在 `check_schema_names()` 通过后、`execute_query()` 之前执行 `check_join_fanout()`；
+  - 发现风险且 `attempt < max_retries` 时触发 `fix_sql()`；若已重试耗尽或模型二次仍输出同等 `JOIN` 写法，不阻断执行，仅写入 `result["fanout_warning"]` 并记录 warning 放行，避免误杀复杂业务查询。
+
+---
+
+### OPT-10（Phase 3 / P1）：多表 API v1 契约、多 Sheet / `.sqlite` 导入与关系管理
+
+#### 3.9.1 针对文件与范围
+- 修改：`api/datasets.py`、`api/models.py`、`api/services.py`、`api/main.py`、`api/errors.py`（按需）
+
+#### 3.9.2 存储与导入规格（`api/datasets.py`）
+- **元数据扩展**：
+  - `datasets` 表幂等迁移新增 `group_id TEXT`（标记同一次多 Sheet Excel / `.sqlite` 批量导入的逻辑工作区分组，缺省为 `None`）；
+  - 新增关系表 DDL（在 `init_dataset_tables` 创建）：
+    ```sql
+    CREATE TABLE IF NOT EXISTS dataset_relations (
+        id TEXT PRIMARY KEY,
+        left_dataset_id TEXT NOT NULL,
+        left_col TEXT NOT NULL,
+        right_dataset_id TEXT NOT NULL,
+        right_col TEXT NOT NULL,
+        cardinality TEXT NOT NULL DEFAULT 'N:1',
+        source TEXT NOT NULL DEFAULT 'manual',
+        updated_at TEXT NOT NULL,
+        UNIQUE(left_dataset_id, left_col, right_dataset_id, right_col)
+    );
+    ```
+  - `remove_dataset()` 同步级联清理 `dataset_relations` 中涉及该 `dataset_id` 的关系行。
+- **批量多表导入能力**：
+  - **多 Sheet `.xlsx`**：遍历 `openpyxl`/`pandas` 所有非空 Sheet，分别走 `optimize_dataframe_dtypes`、`df.to_sql`、`profile_table`，共享同一个 `group_id`；导入后对同组多表自动运行 `infer_table_relations()` 并写入 `dataset_relations`。
+  - **`.sqlite` / `.db` 安全导入**：
+    - 校验文件大小 `<= 50MB` 且前 16 字节严格匹配 SQLite 魔数头 `b"SQLite format 3\x00"`；
+    - 通过临时隔离文件只读打开，仅提取业务用户表（过滤 `sqlite_%`、`api_keys`、视图/触发器），校验总表数不突破剩余 `MAX_DATASETS` 配额，逐表按安全白名单与表大小上限拷贝为平台托管表 `ds_<slug>_<shortid>`；读取 `PRAGMA foreign_key_list` 并写入 `dataset_relations`（`source="fk"`），最后生成列画像缓存，原上传文件不参与后续执行，彻底防恶意触发器/视图/ATTACH 注入。
+
+#### 3.9.3 HTTP 接口契约（100% 向后兼容）
+- **现有接口兼容扩展**：
+  - `QueryRequestV1`：保留 `dataset: str | None = None`，新增可选字段 `datasets: list[str] | None = Field(default=None, max_length=10)`。当同时传入 `datasets` 时按有序去重集合解析为多张物理表（不允许传 `[]`；仅传 1 个时语义等价于单表）；未传 `datasets` 时沿用 `dataset` 逻辑。
+  - `QueryDataV1`：可选追加 `tables_used: list[str] = Field(default_factory=list)` 与 `fanout_warning: str | None = None`。
+  - `DatasetInfo`：可选追加 `group_id: str | None = None`。
+- **新增多表路由（全部挂载 `require_api_key`）**：
+  - `POST /api/v1/datasets/import`：接收多 Sheet `.xlsx` 或 `.sqlite`/`.db`，受日配额约束（按导入数据集组计费并在失败时整组回滚），返回 `ApiEnvelope[DatasetImportResult]`（含新创建的数据集列表与自动发现的 `relations`）。
+  - `GET /api/v1/workspace/schema?datasets=id1,id2`（或无参数回退单表）：一次性返回所选多张表的列信息（含唯一性/空列提示）以及关联的 `relations` 与 `glossary` 汇总，供前端展示。
+  - `GET /api/v1/relations?datasets=id1,id2` & `PUT /api/v1/relations`：查询或维护当前数据集之间的关联关系（校验两边 `dataset_id` 与物理列名合法存在，`cardinality` 属 `1:1`/`1:N`/`N:1`/`M:N`，非法返回 422；最多 50 条关系/库）。
+
+---
+
+### OPT-11（Phase 3 / P1）：React Web 工作台多表交互升级
+
+#### 3.10.1 针对文件与范围
+- 修改：`frontend/src/apiV1/types.ts`、`frontend/src/apiV1/client.ts`、`frontend/src/App.tsx`、`frontend/src/components/Sidebar.tsx`、`frontend/src/components/Inspector.tsx`、`frontend/src/types.ts`、`frontend/src/styles.css`、`frontend/src/apiV1/envelope.test.ts`
+
+#### 3.10.2 前端状态与组件改造规格
+1. **契约类型与请求客户端（`apiV1/types.ts`、`apiV1/client.ts`）**：
+   - `ErrorCode` 补齐 `UNANSWERABLE_QUESTION`、`UPLOAD_REJECTED`；新增 `TableRelation`、`WorkspaceSchemaData`、`DatasetImportData` 类型。
+   - `buildQueryBody(question, page, pageSize, datasets?: string | string[])`：单值保持历史兼容（省略默认 `"orders"` 或单传 `dataset`），多选（`>= 2` 项）时传 `datasets: string[]`（`DEFAULT_DATASET_ID` 仅在单表省略，多表联查时保留明确列表传给后端）。
+   - 新增客户端函数：`loadWorkspaceMultiOverviewV1Live()`、`uploadDatasetBatchLive()`、`getRelationsLive()`、`saveRelationsLive()`；保持原有 `listDatasetsLive`、`uploadDatasetLive`、`buildQueryBody` 对现有 24 个 Vitest 测试兼容。
+2. **多表选择与状态管理（`App.tsx`）**：
+   - 将单一 `datasetId` 升级为 `selectedDatasetIds: string[]`（默认 `["orders"]`，至少保留 1 项，上限 10 项）；
+   - 顶栏 `.topbar__context` 单选时显示表名，多选时显示 `联合查询（N 张表）`；
+   - 切换选中表集合或触发批量导入时，复用 `queryAbortRef.current?.abort()` 取消在途查询，避免旧结果以新表集合名义展示。
+3. **左侧边栏多表勾选与关联查看（`Sidebar.tsx`）**：
+   - **数据源区**：由单选 `<select>` 升级为支持单选快捷切换或“多表联查”勾选模式（展示所属 `group_id` 分组标识与表行数），并支持导入 `.csv` / `.xlsx`（多 Sheet 可选导入）/ `.sqlite`；
+   - **Schema 区**：支持按表名折叠/展开多张选中表的字段列表，复用现有 `/` 快捷键实现**跨选中表的全局字段名检索**；
+   - **表间关联摘要区**：当选中 `>= 2` 张表时在 Schema 下方紧凑渲染已识别的关系徽章（如 `orders.user_id → users.user_id · N:1`），支持用户一键点击删除误推断关系或添加关联列。
+4. **右侧检查器扩展（`Inspector.tsx`）**：
+   - 在执行详情展示实际命中的物理表列表（`tables_used`）；若后端返回 `fanout_warning` 提示，在执行详情下方显示非阻断式黄色提醒标签。
+
+---
+
+### OPT-07（Phase 4 / P2，可选）：只读 MCP Server 能力开放
+
+#### 3.11.1 针对文件
 - 新增：`mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`
 - 修改：`pyproject.toml`（可选依赖 `mcp` 与 `[project.scripts]` 入口 `dataquery-mcp = "mcp_server.server:main"`）
 
-#### 3.7.2 工具契约（全部只读）
-基于 `mcp.server.fastmcp.FastMCP("dataquery-copilot")` 实现 4 个工具，底层强制通过 `DataLoader` 白名单与 `V1_MAX_ROWS=100` 截断：
+#### 3.11.2 工具契约（全部只读）
+基于 `mcp.server.fastmcp.FastMCP("dataquery-copilot")` 实现 4 个工具，底层强制通过 `DataLoader` 白名单与 `V1_MAX_ROWS=100` 截断（Phase 3 多表落地后可直接支持传入多 `dataset_ids`）：
 1. `list_datasets() -> list[dict]`：返回默认表 `orders` 及 `datasets` 表已注册数据集列表。
-2. `describe_dataset(dataset_id: str = "orders") -> dict`：返回表结构、Profiling 摘要及配置好的 `dataset_glossary`。
+2. `describe_dataset(dataset_id: str = "orders") -> dict`：返回表结构、Profiling 摘要、已配 `dataset_glossary` 及关联关系摘要。
 3. `check_answerable(question: str, dataset_id: str = "orders") -> dict`：基于表列名、Profiling 样本及 Glossary 做轻量可行性预判与缺失字段提示。
-4. `ask_dataset(question: str, dataset_id: str = "orders", clean_result: bool = True) -> dict`：执行 `QueryEngine.ask()`，返回 `sql`、`columns`、`rows`（截断至 100 行）、`row_count`、`truncated`、`chart_hint`、`execution_time`、`probed`。
+4. `ask_dataset(question: str, dataset_id: str = "orders", clean_result: bool = True) -> dict`：执行 `QueryEngine.ask()`，返回 `sql`、`columns`、`rows`（截断至 100 行）、`row_count`、`truncated`、`chart_hint`、`execution_time`、`probed`、`tables_used`。
 
 ---
 
@@ -428,22 +571,34 @@ class ProbeFinding:
 | Create | `src/sql_guard.py`、`src/empty_probe.py`、`tests/test_sql_guard.py`、`tests/test_empty_probe.py` | 多语句/嵌套写节点/扩展函数拦截；CTE/子查询别名不误报；`did you mean` 建议；0 行 & 纯聚合 `0/NULL` 触发；单次探针与等价 SQL 收敛 |
 | Modify | `pyproject.toml`、`requirements.txt`、`src/data_loader.py`、`src/llm_client.py`、`src/query_engine.py`、`api/datasets.py`、`api/services.py` | 前导零保护；`profile_table` 低基数/全 NULL/截断；Web 上传调用 `optimize_dataframe_dtypes` 与 `profile_json` 迁移；`QueryEngine` 全链路集成 |
 
-### Phase 2（P1 — 已完成）：OPT-04 + OPT-05 + OPT-06 + 0.4 待加固项
+### Phase 2（P1 — 已完成，commit `76e6754`）：OPT-04 + OPT-05 + OPT-06 + 0.4 待加固项
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `eval/README.md`、`eval/datasets/orders_bench.json`、`eval/run_eval.py`、`tests/test_glossary.py`、`tests/test_eval_runner.py` | Glossary CRUD 与上限校验；`-- UNANSWERABLE:` 识别与 422 映射；确定性结果集比对（顺序无关/浮点容差） |
-| Modify | `src/llm_client.py`、`src/query_engine.py`、`src/visualizer.py`、`api/datasets.py`、`api/main.py`、`api/models.py`、`api/services.py`、`api/errors.py` | System Prompt 无硬编码 `orders`；`YYYY-MM` / `YYYY-MM-DD` 识别为 `line`；多列纯文本不误判 `bar` |
+| Modify | `src/llm_client.py`、`src/query_engine.py`、`src/sql_guard.py`、`src/empty_probe.py`、`src/visualizer.py`、`api/datasets.py`、`api/main.py`、`api/models.py`、`api/services.py`、`api/errors.py` | System Prompt 无硬编码 `orders`；分号尾随注释放行；探针降级兜底与日期范围探测；`YYYY-MM` / `YYYY-MM-DD` 识别为 `line`；多列纯文本不误判 `bar` |
 
-### Phase 3（P2 — 按需待定）：OPT-07
+### Phase 3（P1 — 规划完成待实施）：全栈多表升级（OPT-08 ~ OPT-11）
+- **Milestone 3A（后端多表引擎，可独立先上线并用 BIRD 全量检验）**：
+| 类型 | 文件 | 核心测试点（`tests/`） |
+| :--- | :--- | :--- |
+| Create | `src/relation_inferrer.py`、`src/fanout_guard.py`、`tests/test_multi_table.py` | `PRAGMA foreign_key_list` 与隐式同名/`_id` 关联推断（`1:1`/`N:1`/`M:N`）；多表 `allowed_tables` 白名单与跨表列名路由；`1:N` `SUM(amount)` JOIN 扇出拦截与 CTE 改写自愈 |
+| Modify | `src/data_loader.py`、`src/query_engine.py`、`src/empty_probe.py` | `list_user_tables` 过滤系统表；`load_excel_all_sheets`；`probe_filters_multi` 按别名路由物理表；单表构造/缓存 100% 向后兼容 |
+- **Milestone 3B（多表 API v1 与 React 工作台）**：
+| 类型 | 文件 | 核心测试点（`tests/` & `frontend/`） |
+| :--- | :--- | :--- |
+| Modify (API) | `api/datasets.py`、`api/models.py`、`api/services.py`、`api/main.py`、`tests/test_multi_table_api.py` | `dataset_relations` DDL；多 Sheet `.xlsx` 与 `.sqlite`（魔数/系统表/配额/视图隔离）批量导入；`datasets: list[str]` 联查兼容旧 `dataset`；`/workspace/schema` 与 `/relations` CRUD 校验 |
+| Modify (UI) | `frontend/src/apiV1/types.ts`、`client.ts`、`App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`envelope.test.ts` | 多表勾选（1~10 表）与请求体构造；跨表 Schema 搜索与折叠；表间关联列表维护；`AbortController` 取消在途并发与 Vitest/构建通过 |
+
+### Phase 4（P2 — 按需待定）：OPT-07
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`、`tests/test_mcp_server.py` | 4 个只读工具响应结构；数据集隔离；超 100 行截断；无写操作暴露 |
 
-### 最终权威验收（Final Benchmark — 待实施）：BIRD 单表子集（对齐 `NVIDIA/auto-ontology-eval`）
+### 最终权威验收（Final Benchmark — 待实施）：BIRD 公开基准（对齐 `NVIDIA/auto-ontology-eval`）
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
-| Create | `eval/seed_bird_single_table.py`（产出 `eval/datasets/bird/single_table_bench.json`，不入库） | `sqlglot` 单表过滤正确性（排除 CTE 别名、排除多表 JOIN）；`evidence -> glossary` 转换；抽样参数 |
-| Modify | `eval/run_eval.py`、`.gitignore`（追加 `eval/datasets/bird/`）、`tests/test_eval_runner.py` | 题目级 `db_path`/`table_name` 路由；`--scoring bird_ex` 集合等价与 `1e-4` 容差；按难度汇总统计 |
+| Create | `eval/seed_bird.py`（产出 `eval/datasets/bird/bench.json`，不入库） | 单表/多表全量筛选；`evidence -> glossary` 转换；多库抽样参数 |
+| Modify | `eval/run_eval.py`、`.gitignore`（追加 `eval/datasets/bird/`）、`tests/test_eval_runner.py` | 题目级 `db_path` + `table_names` 多表路由；`--scoring bird_ex` 集合等价与 `1e-4` 容差；按难度及单表/多表汇总统计 |
 
 ### 每阶段交付验收命令（Windows PowerShell）
 ```powershell
@@ -454,7 +609,10 @@ cd frontend; npm test; npm run build; cd ..
 
 ---
 
-## 5. Non-Goals 与未来演进预留
+## 5. Non-Goals 与架构红线
 
-1. **Non-Goals**：不引入 Postgres/pgvector/Redis；不改用高延迟多轮 ReAct Agent；暂不内置企业级 SSO/RBAC；暂不做跨多数据集自动外键图谱编译。
-2. **多表 JOIN 扇出检测预留**：OPT-01 已在列画像中采集 `distinct_ratio` 与 `is_unique`。当未来扩展多表联合查询时，可直接基于 `sqlglot.optimizer.scope.traverse_scope` 移植 `NVIDIA/auto-ontology` 的 `fanout.py`，拦截 `SUM(主表金额) FROM 主表 JOIN 重复键明细表` 引起的统计膨胀。
+1. **Non-Goals（保持轻量定位）**：
+   - 不引入 Postgres / pgvector / Redis 等外部服务依赖，多表元数据与关联关系统一持久化在本地 SQLite；
+   - 不改用高延迟多轮 ReAct Agent（保持单轮 Prompt 注入多表 Schema/关系 + 确定性护栏纠错的快响应链路）；
+   - 暂不内置企业级多租户 SSO / RBAC，且单次跨表联查限定在同一 SQLite 库最多 10 张表内。
+2. **安全隔离红线**：用户上传的外部 `.sqlite` 文件仅作为只读输入提取白名单数据表并做独立重写入库，严禁直接对上传文件执行原生 SQL 查询，避免触发器、恶意视图或自定义扩展注入风险。
