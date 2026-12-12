@@ -47,6 +47,10 @@
   - Baseline（OPT-01~03 与 glossary 关闭）：`8/12 (66.7%)` | `false_empty=1 (10.0%)` | `avg=13.722s` | `chart=3/4`（`enum_mismatch` 0/2、`glossary_metric` 0/2）
   - Enhanced（Phase 1 + Phase 2 全开）：**`12/12 (100.0%)`** | `false_empty=0 (0.0%)` | `retries=0` | `avg=6.317s` | `chart=4/4` | `Fixed=4 (q_enum_01, q_enum_02, q_glossary_01, q_glossary_02), Regressed=0`。
   - **额外发现并修复**：Round 3 首跑曾暴露 `sqlglot` 把分号后尾随 `-- 注释`解析成第二个 `exp.Semicolon` 节点并误拒单条 `SELECT` 的问题，已在 `src/sql_guard.py` 过滤 `exp.Semicolon` 并更新 Prompt 规则 6 后全部放行。
+- **Round 4（OPT-06 `orders_bench.json` 全量 36 题双臂对照）**：
+  - Baseline：`25/36 (69.4%)` | `false_empty=3 (10.0%)` | `retries=0` | `avg=16.669s` | `chart=13/14`（`basic_agg` 6/6、`filtered_query` 6/6、`temporal_trend` 6/6、`enum_mismatch` 1/6、`glossary_metric` 0/6、`unanswerable` 6/6）
+  - Enhanced：**`35/36 (97.2%)`** | `false_empty=0 (0.0%)` | `retries=1` | `probed=1` | `avg=8.465s` | `chart=14/14`（`basic_agg` 6/6、`filtered_query` 5/6、`temporal_trend` 6/6、`enum_mismatch` 6/6、`glossary_metric` 6/6、`unanswerable` 6/6）
+  - `Fixed=11`（`q_enum_01`~`q_enum_05`、`q_glossary_01`~`q_glossary_06`），`Regressed=1`（`q_filter_06`“2024年海外地区有多少笔订单？”）：`q_enum_05`（平板电脑）由 OPT-03 探针采样后自动改写为 `LIKE '%平板%'` 命中；`q_filter_06` 模型看到 OPT-01 枚举中无`'海外'`后主动触发 `-- UNANSWERABLE:`，后续若需让“缺失枚举值查询”返回 `0` 而非拒答，可在 Prompt 规则 5 补充区分“缺失列/指标”与“值不存在于现有列枚举中”。
 
 ### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
