@@ -1,6 +1,6 @@
 # DataQuery-Copilot 优化技术方案（Engineering Spec）
 
-> **状态**：Phase 1（OPT-01 ~ OPT-03）与 Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）已完成；Phase 3（OPT-08 ~ OPT-11 全栈多表升级）规划完成待实施；Phase 4（OPT-07 MCP）可选待定
+> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）与 **Phase 3（OPT-08 ~ OPT-11 全栈多表升级）**已全部实现并通过全量测试；下一步可直接开展 BIRD 权威基准验收（§3.6.3）；Phase 4（OPT-07 MCP）可选待定
 > **受众**：代码实现 Agent 与工程维护者
 > **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
 > **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
@@ -21,10 +21,10 @@
 | **Phase 2 (P1)** | **OPT-04** Prompt 精简 + `dataset_glossary` | ✅ 已完成 | `src/llm_client.py`（`LLM_API_KEY`/`LLM_BASE_URL`、无硬编码 Prompt、`GLOSSARY` 与 `-- UNANSWERABLE:`）、`src/query_engine.py`、`api/datasets.py`、`api/errors.py`、`api/models.py`、`api/services.py`、`api/main.py` |
 | **Phase 2 (P1)** | **OPT-05** 图表类型识别修复与趋势图增强 | ✅ 已完成 | `src/visualizer.py`（`_is_temporal_series`、`detect_chart_type` 数值列与行数校验、`line_chart` 稀疏 X 刻度）、`tests/test_visualizer.py` |
 | **Phase 2 (P1)** | **OPT-06** Execution Accuracy 离线评测基准 | ✅ 已完成 | `eval/datasets/orders_bench.json`（36 题 / 6 类）、`eval/run_eval.py`（`results_match` 与双臂对照）、`eval/README.md`、`tests/test_eval_runner.py` |
-| **Phase 3 (P1)** | **OPT-08** 多表数据接入、显式外键与隐式关联发现 | ⏳ 待实施 | 见第 3.7 节（`src/data_loader.py`、`src/relation_inferrer.py`） |
-| **Phase 3 (P1)** | **OPT-09** 多表查询引擎、多表探针与 JOIN 扇出保护 | ⏳ 待实施 | 见第 3.8 节（`src/query_engine.py`、`src/empty_probe.py`、`src/fanout_guard.py`） |
-| **Phase 3 (P1)** | **OPT-10** 多表 API v1、多 Sheet/`.sqlite` 导入与关系管理 | ⏳ 待实施 | 见第 3.9 节（`api/datasets.py`、`api/models.py`、`api/services.py`、`api/main.py`） |
-| **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ⏳ 待实施 | 见第 3.10 节（`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`apiV1/*`） |
+| **Phase 3 (P1)** | **OPT-08** 多表数据接入、显式外键与隐式关联发现 | ✅ 已完成 | Commit `f7252c3`（3A）：`src/data_loader.py`（`list_user_tables`、`get_foreign_keys`、`load_excel_all_sheets`、`get_multi_table_schema_text`）、`src/relation_inferrer.py`（`TableRelation`、`infer_table_relations`） |
+| **Phase 3 (P1)** | **OPT-09** 多表查询引擎、多表探针与 JOIN 扇出保护 | ✅ 已完成 | Commit `f7252c3`（3A）：`src/query_engine.py`（`table_names`/`tables_used`/`fanout_warning`）、`src/empty_probe.py`（`probe_filters_multi`）、`src/fanout_guard.py`（`check_join_fanout`）、`tests/test_multi_table.py` |
+| **Phase 3 (P1)** | **OPT-10** 多表 API v1、多 Sheet/`.sqlite` 导入与关系管理 | ✅ 已完成 | Milestone 3B：`api/datasets.py`（`dataset_relations`、`group_id`、`register_batch_import`、`replace_relations`）、`api/models.py`、`api/services.py`、`api/main.py`、tests/test_multi_table_api.py |
+| **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ✅ 已完成 | Milestone 3B：`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`apiV1/*`（`vitest` 29 passed + `vite build` 通过） |
 | **Phase 4 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.11 节（按需开放，可复用多表引擎） |
 | **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ⏳ 待实施 | 见第 3.6.3 节（对齐 `NVIDIA/auto-ontology-eval` 的 BIRD SQLite 基准，作为项目最终权威验收测试） |
 
@@ -32,9 +32,9 @@
 
 - **运行时依赖**：已安装 `sqlglot==30.40.0`（已在 `pyproject.toml` 和 `requirements.txt` 声明 `sqlglot>=25.0.0`）。
 - **测试状态**：
-  - 后端：`python -m pytest tests/ -q` → **327 passed**（Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 并扩充 `test_sql_guard.py`、`test_empty_probe.py`、`test_llm_client.py`、`test_visualizer.py`、`test_api_v1.py`）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步。
-  - 前端：`vitest run` → **24 passed**，`tsc --noEmit` 与 `vite build` 通过。
-  - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 2 新增与主要改造模块。
+  - 后端：`python -m pytest tests/ -q` → **340 passed**（Phase 3A 新增 `tests/test_multi_table.py` 7 个用例，Phase 3B 新增 `tests/test_multi_table_api.py` 6 个用例；Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py`）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步为 340。
+  - 前端：`vitest run` → **29 passed**，`tsc --noEmit` 与 `vite build` 通过。
+  - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 1 ~ Phase 3 全部新增与改造模块。
 - **本地测试 `.env`（严禁提交/推送）**：根目录已建立 `.env`（位于 `.gitignore` 第 1 行），配置 OpenAI 兼容测试入口 `LLM_BASE_URL=https://discovery-api.intern-ai.org.cn/v1`，常用测试模型 `Sage-S2.1-Flash`。
 
 ### 0.3 真模型实测记录（`Sage-S2.1-Flash` / `data/query.db` 5,000 行）
@@ -577,8 +577,8 @@ class TableRelation:
 | Create | `eval/README.md`、`eval/datasets/orders_bench.json`、`eval/run_eval.py`、`tests/test_glossary.py`、`tests/test_eval_runner.py` | Glossary CRUD 与上限校验；`-- UNANSWERABLE:` 识别与 422 映射；确定性结果集比对（顺序无关/浮点容差） |
 | Modify | `src/llm_client.py`、`src/query_engine.py`、`src/sql_guard.py`、`src/empty_probe.py`、`src/visualizer.py`、`api/datasets.py`、`api/main.py`、`api/models.py`、`api/services.py`、`api/errors.py` | System Prompt 无硬编码 `orders`；分号尾随注释放行；探针降级兜底与日期范围探测；`YYYY-MM` / `YYYY-MM-DD` 识别为 `line`；多列纯文本不误判 `bar` |
 
-### Phase 3（P1 — 规划完成待实施）：全栈多表升级（OPT-08 ~ OPT-11）
-- **Milestone 3A（后端多表引擎，可独立先上线并用 BIRD 全量检验）**：
+### Phase 3（P1 — 已完成，3A Commit `f7252c3` + 3B 全栈联调）：全栈多表升级（OPT-08 ~ OPT-11）
+- **Milestone 3A（后端多表引擎，Commit `f7252c3` — 已完成）**：
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `src/relation_inferrer.py`、`src/fanout_guard.py`、`tests/test_multi_table.py` | `PRAGMA foreign_key_list` 与隐式同名/`_id` 关联推断（`1:1`/`N:1`/`M:N`）；多表 `allowed_tables` 白名单与跨表列名路由；`1:N` `SUM(amount)` JOIN 扇出拦截与 CTE 改写自愈 |

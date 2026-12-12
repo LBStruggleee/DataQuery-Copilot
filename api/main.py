@@ -25,16 +25,21 @@ from .datasets import (
     init_dataset_tables,
     list_datasets,
     list_glossary,
+    list_relations,
+    register_batch_import,
     register_upload,
     remove_dataset,
     replace_glossary,
+    replace_relations,
     resolve_table,
+    resolve_tables,
 )
 from .errors import APIError, ErrorCode
 from .logjson import JsonFormatter
 from .metrics import MetricsMiddleware, record_query, snapshot
 from .models import (
     ApiEnvelope,
+    DatasetImportResult,
     DatasetInfo,
     GlossaryItem,
     GlossaryUpdateRequest,
@@ -43,7 +48,10 @@ from .models import (
     QualityResponse,
     QueryDataV1,
     QueryRequestV1,
+    RelationsUpdateRequest,
     SchemaResponse,
+    TableRelationItem,
+    WorkspaceSchemaData,
 )
 from .request_context import RequestContextMiddleware, get_request_id
 from .services import DataQueryService
@@ -315,10 +323,41 @@ def create_app() -> FastAPI:
             return JSONResponse(status_code=422, content=_envelope("INVALID_QUESTION", "问题不能为空", None, request_id))
         record_query()
         try:
-            table = resolve_table(service.db_path, payload.dataset)
             # SUP-01 配套：配额已尽提前 429，不白付一次 LLM 成本
-            ensure_quota_available(service.db_path, key_hash)
-            data = service.query_page(question, payload.clean_result, payload.max_retries, payload.page, payload.page_size, table_name=table)
+            if payload.datasets is not None:
+                pairs = resolve_tables(service.db_path, payload.datasets)
+                ensure_quota_available(service.db_path, key_hash)
+                if len(pairs) == 1:
+                    data = service.query_page(
+                        question,
+                        payload.clean_result,
+                        payload.max_retries,
+                        payload.page,
+                        payload.page_size,
+                        table_name=pairs[0][1],
+                    )
+                else:
+                    data = service.query_page(
+                        question,
+                        payload.clean_result,
+                        payload.max_retries,
+                        payload.page,
+                        payload.page_size,
+                        table_name=pairs[0][1],
+                        table_names=[p[1] for p in pairs],
+                        dataset_ids=[p[0] for p in pairs],
+                    )
+            else:
+                table = resolve_table(service.db_path, payload.dataset)
+                ensure_quota_available(service.db_path, key_hash)
+                data = service.query_page(
+                    question,
+                    payload.clean_result,
+                    payload.max_retries,
+                    payload.page,
+                    payload.page_size,
+                    table_name=table,
+                )
             # SUP-01：查询成功后才记账，失败不扣；P2-15：记账为 BEGIN IMMEDIATE 原子事务
             charge_quota(service.db_path, key_hash)
         except APIError as error:
@@ -445,6 +484,144 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 status_code=500,
                 content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "保存业务词典失败"), None, request_id),
+            )
+
+    @application.post("/api/v1/datasets/import", response_model=ApiEnvelope[DatasetImportResult])
+    async def import_datasets_batch_v1(
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        key_hash: str = Depends(require_api_key),
+        file: UploadFile = File(...),
+    ):
+        request_id = get_request_id(request)
+        db_path = service.db_path
+        try:
+            await anyio.to_thread.run_sync(ensure_quota_available, db_path, key_hash)
+            if _content_length_exceeds(request, MAX_UPLOAD_BYTES):
+                raise APIError(ErrorCode.UPLOAD_REJECTED, 422, "文件超过 50MB 上限")
+            content = await _read_upload_bounded(file, MAX_UPLOAD_BYTES)
+            result = await anyio.to_thread.run_sync(
+                register_batch_import, db_path, file.filename or "upload.xlsx", content
+            )
+            try:
+                await anyio.to_thread.run_sync(charge_quota, db_path, key_hash)
+            except APIError:
+                for item in result["datasets"]:
+                    remove_dataset(db_path, item["id"], item["table_name"])
+                raise
+            return _envelope("OK", "ok", result, request_id)
+        except APIError as error:
+            logger.warning(
+                "v1 batch import rejected",
+                extra={"request_id": request_id, "code": error.code.value, "detail": error.message},
+            )
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 batch import failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "批量导入失败"), None, request_id),
+            )
+
+    @application.get("/api/v1/workspace/schema", response_model=ApiEnvelope[WorkspaceSchemaData])
+    def workspace_schema_v1(
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+        datasets: str | None = Query(default=None),
+    ):
+        request_id = get_request_id(request)
+        try:
+            raw_ids = [s.strip() for s in datasets.split(",") if s.strip()] if datasets is not None else None
+            pairs = resolve_tables(service.db_path, raw_ids)
+            return _envelope("OK", "ok", service.workspace_schema(pairs), request_id)
+        except ValueError as error:
+            return JSONResponse(
+                status_code=404,
+                content=_envelope("TABLE_NOT_FOUND", _public_message("TABLE_NOT_FOUND", str(error)), None, request_id),
+            )
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 workspace schema failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "工作区 Schema 查询失败"), None, request_id),
+            )
+
+    @application.get("/api/v1/relations", response_model=ApiEnvelope[list[TableRelationItem]])
+    def get_relations_v1(
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+        datasets: str | None = Query(default=None),
+    ):
+        request_id = get_request_id(request)
+        try:
+            ds_ids = [s.strip() for s in datasets.split(",") if s.strip()] if datasets else None
+            return _envelope("OK", "ok", list_relations(service.db_path, ds_ids), request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 get relations failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取表间关联失败"), None, request_id),
+            )
+
+    @application.put("/api/v1/relations", response_model=ApiEnvelope[list[TableRelationItem]])
+    def update_relations_v1(
+        payload: RelationsUpdateRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            raw_items = [item.model_dump() for item in payload.items]
+            items = replace_relations(
+                service.db_path, raw_items, scope_dataset_ids=payload.scope_datasets
+            )
+            return _envelope("OK", "ok", items, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 update relations failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "保存表间关联失败"), None, request_id),
             )
 
     return application

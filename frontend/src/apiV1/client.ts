@@ -1,6 +1,16 @@
 /** v1 真实客户端：统一解信封、按码抛错、分页参数钳制。 */
 import type { HealthStatus, QualityInfo, QueryResponse, SchemaInfo } from "../types";
-import type { ApiEnvelope, DatasetInfo, ErrorCode, V1QueryData } from "./types";
+import type {
+  ApiEnvelope,
+  DatasetImportData,
+  DatasetInfo,
+  ErrorCode,
+  TableRelation,
+  TableRelationInput,
+  V1QueryData,
+  WorkspaceSchemaData,
+  WorkspaceTableSchema,
+} from "./types";
 
 const V1_BASE = `${(import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "")}/api/v1`;
 
@@ -89,7 +99,12 @@ export const DEFAULT_DATASET_ID = "orders";
 
 export const DEFAULT_PAGE_SIZE = 10;
 
-export function buildQueryBody(question: string, page: number, pageSize: number, dataset?: string) {
+export function buildQueryBody(
+  question: string,
+  page: number,
+  pageSize: number,
+  dataset?: string | string[],
+) {
   const body: Record<string, unknown> = {
     question,
     clean_result: true,
@@ -97,7 +112,16 @@ export function buildQueryBody(question: string, page: number, pageSize: number,
     page: Math.max(1, Math.floor(page) || 1),
     page_size: Math.min(50, Math.max(1, Math.floor(pageSize) || 10)),
   };
-  if (dataset && dataset !== DEFAULT_DATASET_ID) body.dataset = dataset;
+  if (Array.isArray(dataset)) {
+    const unique = Array.from(new Set(dataset.map((d) => d.trim()).filter(Boolean)));
+    if (unique.length === 1) {
+      if (unique[0] !== DEFAULT_DATASET_ID) body.dataset = unique[0];
+    } else if (unique.length >= 2) {
+      body.datasets = unique.slice(0, 10);
+    }
+  } else if (dataset && dataset !== DEFAULT_DATASET_ID) {
+    body.dataset = dataset;
+  }
   return body;
 }
 
@@ -117,8 +141,43 @@ export async function loadWorkspaceOverviewV1Live(signal?: AbortSignal, dataset?
   return { health: health.data, schema: schema.data, quality: quality.data };
 }
 
+export async function loadWorkspaceMultiOverviewV1Live(
+  signal?: AbortSignal,
+  datasetIds?: string[],
+): Promise<{
+  health: HealthStatus;
+  schema: SchemaInfo;
+  quality: QualityInfo;
+  workspaceTables: WorkspaceTableSchema[];
+  relations: TableRelation[];
+}> {
+  const unique = Array.from(new Set((datasetIds ?? [DEFAULT_DATASET_ID]).map((d) => d.trim()).filter(Boolean)));
+  const activeIds = unique.length > 0 ? unique.slice(0, 10) : [DEFAULT_DATASET_ID];
+  const primaryId = activeIds[0];
+  const wsQuery = `?datasets=${encodeURIComponent(activeIds.join(","))}`;
+  const [health, wsSchema, quality] = await Promise.all([
+    fetchEnvelope<HealthStatus>("/health", { signal }),
+    fetchEnvelope<WorkspaceSchemaData>(`/workspace/schema${wsQuery}`, { signal }),
+    fetchEnvelope<QualityInfo>(`/quality${datasetParam(primaryId)}`, { signal }),
+  ]);
+  const primaryTable = wsSchema.data.tables[0];
+  const fallbackSchema: SchemaInfo = primaryTable
+    ? {
+        table_name: primaryTable.table_name,
+        columns: primaryTable.columns.map((c) => ({ name: c.name, type: c.type })),
+      }
+    : { table_name: "orders", columns: [] };
+  return {
+    health: health.data,
+    schema: fallbackSchema,
+    quality: quality.data,
+    workspaceTables: wsSchema.data.tables,
+    relations: wsSchema.data.relations,
+  };
+}
+
 export async function runQueryV1Live(
-  question: string, page: number, pageSize: number, dataset?: string, signal?: AbortSignal,
+  question: string, page: number, pageSize: number, dataset?: string | string[], signal?: AbortSignal,
 ): Promise<{ data: V1QueryData; requestId: string }> {
   return fetchEnvelope<V1QueryData>("/query", {
     method: "POST",
@@ -138,6 +197,33 @@ export async function uploadDatasetLive(file: File, signal?: AbortSignal): Promi
   return fetchEnvelope<DatasetInfo>("/datasets", { method: "POST", body: form, signal });
 }
 
+export async function uploadDatasetBatchLive(
+  file: File, signal?: AbortSignal,
+): Promise<{ data: DatasetImportData; requestId: string }> {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  return fetchEnvelope<DatasetImportData>("/datasets/import", { method: "POST", body: form, signal });
+}
+
+export async function getRelationsLive(
+  datasetIds?: string[], signal?: AbortSignal,
+): Promise<{ data: TableRelation[]; requestId: string }> {
+  const unique = Array.from(new Set((datasetIds ?? []).map((d) => d.trim()).filter(Boolean)));
+  const suffix = unique.length > 0 ? `?datasets=${encodeURIComponent(unique.join(","))}` : "";
+  return fetchEnvelope<TableRelation[]>(`/relations${suffix}`, { signal });
+}
+
+export async function saveRelationsLive(
+  items: TableRelationInput[], scopeDatasets?: string[], signal?: AbortSignal,
+): Promise<{ data: TableRelation[]; requestId: string }> {
+  return fetchEnvelope<TableRelation[]>("/relations", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, scope_datasets: scopeDatasets ?? null }),
+    signal,
+  });
+}
+
 /** v1 数据 → 界面用的 QueryResponse。 */
 export function toQueryResponse(data: V1QueryData): QueryResponse {
   return {
@@ -152,5 +238,7 @@ export function toQueryResponse(data: V1QueryData): QueryResponse {
     retries: data.retries,
     from_cache: data.from_cache,
     error: null,
+    tables_used: data.tables_used ?? [],
+    fanout_warning: data.fanout_warning ?? null,
   };
 }

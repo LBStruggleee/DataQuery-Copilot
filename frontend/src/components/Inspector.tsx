@@ -67,7 +67,15 @@ export function Inspector({ api, result, status, phase, error, requestId = null 
           <div><dt>返回行数</dt><dd>{result.row_count}</dd></div>
           <div><dt>自动重试</dt><dd>{result.retries} 次</dd></div>
           <div><dt>缓存</dt><dd>{result.from_cache ? "已命中" : "未命中"}</dd></div>
+          {result.tables_used && result.tables_used.length > 0 && (
+            <div><dt>涉及表</dt><dd>{result.tables_used.join(", ")}</dd></div>
+          )}
         </dl>
+        {result.fanout_warning && (
+          <p className="fanout-warning" role="status">
+            提示：{result.fanout_warning}
+          </p>
+        )}
       </section>
 
       <section className="inspector-section inspector-section--quality">

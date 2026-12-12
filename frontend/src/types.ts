@@ -1,3 +1,5 @@
+import type { TableRelation, WorkspaceTableSchema } from "./apiV1/types";
+
 export type HealthStatus = {
   status: "ok" | "degraded";
   database_ready: boolean;
@@ -33,6 +35,8 @@ export type ApiState = {
   status: number | null;
   /** P1-22：概览路径保留错误码；"NETWORK_ERROR" 表示网络不可达 */
   code: string | null;
+  workspaceTables?: WorkspaceTableSchema[];
+  relations?: TableRelation[];
 };
 
 export type QueryResponse = {
@@ -47,6 +51,8 @@ export type QueryResponse = {
   retries: number;
   from_cache: boolean;
   error: string | null;
+  tables_used?: string[];
+  fanout_warning?: string | null;
 };
 
 export type QueryPhase = "idle" | "schema" | "generate" | "validate" | "execute" | "complete";

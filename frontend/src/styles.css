@@ -405,3 +405,32 @@ td:first-child { color: var(--text); }
 .upload-button:hover { border-color: var(--accent); color: var(--text); }
 .upload-button.is-disabled { opacity: .45; cursor: not-allowed; }
 .dataset-switcher small { color: var(--muted); font-size: 10px; }
+
+/* Phase 3 多表工作台 */
+.multi-toggle { border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: 5px; font-size: 10px; padding: 2px 7px; cursor: pointer; }
+.multi-toggle:hover, .multi-toggle.is-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); }
+.dataset-multi-list { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+.dataset-multi-item { display: flex; align-items: center; gap: 7px; padding: 4px 5px; border-radius: 4px; font-size: 11px; color: var(--secondary); cursor: pointer; }
+.dataset-multi-item:hover { background: var(--surface-hover); color: var(--text); }
+.dataset-multi-item.is-checked { color: var(--text); }
+.dataset-multi-item__name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dataset-group-badge { font: 9px var(--mono); color: var(--accent); background: var(--accent-soft); padding: 1px 4px; border-radius: 3px; }
+.schema-table-group { margin-bottom: 4px; }
+.schema-table-summary { display: flex; align-items: center; justify-content: space-between; padding: 5px 6px; border-radius: 5px; font-size: 11px; font-weight: 500; color: var(--text); cursor: pointer; user-select: none; }
+.schema-table-summary:hover { background: var(--surface-hover); }
+.schema-table-summary code { font: 10px var(--mono); color: var(--muted); }
+.column-name-wrap { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col-badge { font-style: normal; font-size: 9px; padding: 0 4px; border-radius: 3px; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+.col-badge.is-warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, transparent); }
+.relations-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.relations-section .section-label { margin-bottom: 6px; }
+.relations-list { display: flex; flex-direction: column; gap: 5px; }
+.relation-pill { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2); font-size: 11px; color: var(--secondary); }
+.relation-pill span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relation-pill code { font: 9px var(--mono); color: var(--accent); }
+.relation-pill button { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 3px; font-size: 13px; line-height: 1; }
+.relation-pill button:hover { color: var(--warning); }
+.relation-form { margin-top: 8px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); display: flex; flex-direction: column; gap: 6px; }
+.relation-form__row, .relation-form__actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.relation-form select { height: 28px; min-width: 0; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-1); color: var(--text); font-size: 11px; padding: 0 4px; }
+.fanout-warning { margin: 10px 0 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent); border-radius: 6px; background: color-mix(in srgb, var(--warning) 8%, transparent); color: var(--warning); font-size: 11px; line-height: 1.5; }

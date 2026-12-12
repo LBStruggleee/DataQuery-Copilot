@@ -52,6 +52,9 @@ class QueryRequestV1(BaseModel):
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=10, ge=1, le=50)
     dataset: str | None = Field(default=None, description="数据集 id，缺省为默认 orders 表")
+    datasets: list[str] | None = Field(
+        default=None, max_length=10, description="多表联合查询的数据集 ID 列表（最多 10 张）"
+    )
 
 
 class DatasetInfo(BaseModel):
@@ -60,6 +63,7 @@ class DatasetInfo(BaseModel):
     table_name: str
     rows: int
     created_at: str
+    group_id: str | None = None
 
 
 class MetricsData(BaseModel):
@@ -84,6 +88,8 @@ class QueryDataV1(BaseModel):
     valid: bool
     retries: int
     from_cache: bool
+    tables_used: list[str] = Field(default_factory=list)
+    fanout_warning: str | None = None
 
 
 class GlossaryItemInput(BaseModel):
@@ -103,3 +109,55 @@ class GlossaryItem(BaseModel):
     definition: str
     sql_expr: str
     updated_at: str
+
+
+class TableRelationInput(BaseModel):
+    left_dataset_id: str
+    left_col: str
+    right_dataset_id: str
+    right_col: str
+    cardinality: Literal["1:1", "1:N", "N:1", "M:N"] = "N:1"
+    source: Literal["fk", "inferred", "manual"] = "manual"
+
+
+class TableRelationItem(BaseModel):
+    id: str
+    left_dataset_id: str
+    left_col: str
+    right_dataset_id: str
+    right_col: str
+    cardinality: str
+    source: str
+    updated_at: str
+
+
+class RelationsUpdateRequest(BaseModel):
+    items: list[TableRelationInput] = Field(default_factory=list)
+    scope_datasets: list[str] | None = Field(default=None, max_length=10)
+
+
+class WorkspaceColumnInfo(BaseModel):
+    name: str
+    type: str
+    is_unique: bool = False
+    is_all_null: bool = False
+
+
+class WorkspaceTableSchema(BaseModel):
+    dataset_id: str
+    name: str
+    table_name: str
+    row_count: int
+    columns: list[WorkspaceColumnInfo]
+
+
+class WorkspaceSchemaData(BaseModel):
+    tables: list[WorkspaceTableSchema]
+    relations: list[TableRelationItem]
+    glossary: list[GlossaryItem]
+
+
+class DatasetImportResult(BaseModel):
+    group_id: str
+    datasets: list[DatasetInfo]
+    relations: list[TableRelationItem]

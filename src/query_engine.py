@@ -422,9 +422,10 @@ class QueryEngine:
                     sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
                     continue
 
-                if guard_res.statement is not None:
+                stmt = guard_res.statement
+                if stmt is not None:
                     schema_problems = check_schema_names(
-                        guard_res.statement,
+                        stmt,
                         table_columns,
                         allowed_tables=self.table_names,
                     )
@@ -442,9 +443,9 @@ class QueryEngine:
                         continue
 
                     # 4a-2. OPT-09：JOIN 扇出统计膨胀检测（最多自动提示修正 1 次；二次仍同或超限则非阻断告警放行）
-                    if self.enable_fanout_guard and guard_res.statement.find(exp.Join) is not None:
+                    if self.enable_fanout_guard and stmt.find(exp.Join) is not None:
                         fanout_warnings = check_join_fanout(
-                            guard_res.statement,
+                            stmt,
                             relations=self._relations or (),
                             profiles=profiles_map or None,
                         )

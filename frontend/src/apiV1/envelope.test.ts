@@ -1,7 +1,17 @@
 /** 前端契约测试：v1 信封解析、错误码分支、分页参数（样本形状对标后端 api/models.py）。 */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { V1ApiError, buildQueryBody, fetchEnvelope, listDatasetsLive, uploadDatasetLive } from "./client";
+import {
+  V1ApiError,
+  buildQueryBody,
+  fetchEnvelope,
+  listDatasetsLive,
+  loadWorkspaceMultiOverviewV1Live,
+  saveRelationsLive,
+  toQueryResponse,
+  uploadDatasetBatchLive,
+  uploadDatasetLive,
+} from "./client";
 
 describe("datasets", () => {
   it("解出数据集列表", async () => {
@@ -113,6 +123,120 @@ describe("buildQueryBody", () => {
   it("默认数据集时省略 dataset 字段", () => {
     expect(buildQueryBody("q", 1, 10)).not.toHaveProperty("dataset");
     expect(buildQueryBody("q", 1, 10, "abc123")).toMatchObject({ dataset: "abc123" });
+  });
+
+  it("多表选择时构造 datasets 字段并去重兼容单表", () => {
+    expect(buildQueryBody("q", 1, 10, ["orders"])).not.toHaveProperty("dataset");
+    expect(buildQueryBody("q", 1, 10, ["orders"])).not.toHaveProperty("datasets");
+    expect(buildQueryBody("q", 1, 10, ["ds1"])).toMatchObject({ dataset: "ds1" });
+    expect(buildQueryBody("q", 1, 10, ["orders", "ds1", "ds1"])).toMatchObject({
+      datasets: ["orders", "ds1"],
+    });
+  });
+});
+
+describe("multi-table client", () => {
+  it("批量导入调用 /datasets/import 并解出分组数据集与关系", async () => {
+    vi.stubGlobal("localStorage", { getItem: () => "dqc_mt", setItem: () => {}, removeItem: () => {} });
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({
+      version: "v1",
+      code: "OK",
+      message: "ok",
+      data: {
+        group_id: "grp_1",
+        datasets: [{ id: "d1", name: "a.xlsx::users", table_name: "ds_u_1", rows: 5, created_at: "t", group_id: "grp_1" }],
+        relations: [],
+      },
+      request_id: "req_imp",
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const file = new File(["pk"], "a.xlsx");
+    const res = await uploadDatasetBatchLive(file);
+    expect(res.data.group_id).toBe("grp_1");
+    expect(fetchMock.mock.calls[0][0]).toContain("/api/v1/datasets/import");
+  });
+
+  it("保存表间关联调用 PUT /relations", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({
+      version: "v1",
+      code: "OK",
+      message: "ok",
+      data: [
+        {
+          id: "r1",
+          left_dataset_id: "d1",
+          left_col: "user_id",
+          right_dataset_id: "d2",
+          right_col: "user_id",
+          cardinality: "N:1",
+          source: "manual",
+          updated_at: "t",
+        },
+      ],
+      request_id: "req_rel",
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const saved = await saveRelationsLive(
+      [{ left_dataset_id: "d1", left_col: "user_id", right_dataset_id: "d2", right_col: "user_id", cardinality: "N:1" }],
+      ["d1", "d2"],
+    );
+    expect(saved.data).toHaveLength(1);
+    expect(fetchMock.mock.calls[0][1].method).toBe("PUT");
+  });
+
+  it("loadWorkspaceMultiOverviewV1Live 汇总多表 schema、relations 与 quality", async () => {
+    const fetchMock = vi.fn((url: string) => {
+      if (url.includes("/health")) {
+        return Promise.resolve(jsonResponse({ version: "v1", code: "OK", message: "ok", data: { status: "ok", database_ready: true, llm_configured: true }, request_id: "r1" }));
+      }
+      if (url.includes("/workspace/schema")) {
+        return Promise.resolve(jsonResponse({
+          version: "v1",
+          code: "OK",
+          message: "ok",
+          data: {
+            tables: [{ dataset_id: "d1", name: "orders", table_name: "orders", row_count: 10, columns: [{ name: "order_id", type: "INTEGER", is_unique: true }] }],
+            relations: [],
+            glossary: [],
+          },
+          request_id: "r2",
+        }));
+      }
+      return Promise.resolve(jsonResponse({
+        version: "v1",
+        code: "OK",
+        message: "ok",
+        data: { table_name: "orders", total_rows: 10, total_columns: 1, missing_values: {}, duplicates: 0, column_types: {} },
+        request_id: "r3",
+      }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const overview = await loadWorkspaceMultiOverviewV1Live(undefined, ["orders", "d2"]);
+    expect(overview.workspaceTables).toHaveLength(1);
+    expect(overview.schema.table_name).toBe("orders");
+  });
+
+  it("toQueryResponse 映射 tables_used 与 fanout_warning", () => {
+    const res = toQueryResponse({
+      question: "q",
+      sql: "SELECT 1",
+      columns: ["a"],
+      rows: [{ a: 1 }],
+      row_count: 1,
+      page: 1,
+      page_size: 10,
+      total_pages: 1,
+      truncated: false,
+      chart_hint: "table",
+      execution_time: 0.1,
+      valid: true,
+      retries: 0,
+      from_cache: false,
+      tables_used: ["orders", "users"],
+      fanout_warning: "扇出提醒",
+    });
+    expect(res.tables_used).toEqual(["orders", "users"]);
+    expect(res.fanout_warning).toBe("扇出提醒");
   });
 });
 

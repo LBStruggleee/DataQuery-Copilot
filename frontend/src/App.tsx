@@ -5,13 +5,13 @@ import { Inspector } from "./components/Inspector";
 import { QueryComposer } from "./components/QueryComposer";
 import { ResultsPanel } from "./components/ResultsPanel";
 import { Sidebar } from "./components/Sidebar";
-import { API_KEY_STORAGE_KEY, DEFAULT_PAGE_SIZE, V1ApiError, listDatasetsLive, loadWorkspaceOverviewV1Live, runQueryV1Live, toQueryResponse, uploadDatasetLive } from "./apiV1/client";
+import { API_KEY_STORAGE_KEY, DEFAULT_PAGE_SIZE, V1ApiError, listDatasetsLive, loadWorkspaceMultiOverviewV1Live, runQueryV1Live, saveRelationsLive, toQueryResponse, uploadDatasetBatchLive, uploadDatasetLive } from "./apiV1/client";
 import { HISTORY_LIMIT, buildHistoryItem, readHistory, readTheme, saveHistory, saveTheme, type HistoryMetrics } from "./history";
-import type { DatasetInfo } from "./apiV1/types";
+import type { DatasetInfo, TableRelationInput } from "./apiV1/types";
 import { GithubIcon, ThemeIcon } from "./icons";
 import type { ApiState, QueryHistoryItem, QueryPhase, QueryResponse, QueryStatus } from "./types";
 
-const initialApiState: ApiState = { health: null, schema: null, quality: null, loading: true, error: null, status: null, code: null };
+const initialApiState: ApiState = { health: null, schema: null, quality: null, loading: true, error: null, status: null, code: null, workspaceTables: [], relations: [] };
 const queryPhases: QueryPhase[] = ["schema", "generate", "validate", "execute"];
 const emptyResult: QueryResponse = {
   question: "",
@@ -49,7 +49,7 @@ export default function App() {
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
-  const [datasetId, setDatasetId] = useState("orders");
+  const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>(["orders"]);
   // P2-53：同一渲染帧内双击防并发（queryStatus 闭包值做不到同步互斥）
   const inflightRef = useRef(false);
   // P2-52：在途查询的 AbortController，切换数据集时取消
@@ -63,11 +63,21 @@ export default function App() {
     setApi((current) => ({ ...current, loading: true, error: null, status: null, code: null }));
     try {
       const [overview, ds] = await Promise.all([
-        loadWorkspaceOverviewV1Live(signal, datasetId),
+        loadWorkspaceMultiOverviewV1Live(signal, selectedDatasetIds),
         listDatasetsLive(signal),
       ]);
       setDatasets(ds.data);
-      setApi({ health: overview.health, schema: overview.schema, quality: overview.quality, loading: false, error: null, status: null, code: null });
+      setApi({
+        health: overview.health,
+        schema: overview.schema,
+        quality: overview.quality,
+        workspaceTables: overview.workspaceTables,
+        relations: overview.relations,
+        loading: false,
+        error: null,
+        status: null,
+        code: null,
+      });
     } catch (error) {
       // P1-21：数据集/Key 切换导致的过期请求（AbortController 已取消）静默丢弃，不用旧响应覆盖新状态
       if (signal?.aborted) return;
@@ -79,7 +89,7 @@ export default function App() {
         setApi((current) => ({ ...current, loading: false, error: "网络错误：无法连接数据服务，请检查网络与 API 地址后重试。", status: null, code: "NETWORK_ERROR" }));
       }
     }
-  }, [datasetId]);
+  }, [selectedDatasetIds]);
 
   function changeApiKey(next: string) {
     setApiKey(next);
@@ -90,11 +100,15 @@ export default function App() {
     void refreshOverview();
   }
 
-  function changeDataset(next: string) {
-    if (next === datasetId) return;
-    // P2-52：切换数据集时取消在途查询，旧数据集的迟到响应不再覆盖展示
+  function changeSelectedDatasets(nextIds: string[]) {
+    const normalized = Array.from(new Set(nextIds.map((id) => id.trim()).filter(Boolean))).slice(0, 10);
+    if (normalized.length === 0) return;
+    if (normalized.length === selectedDatasetIds.length && normalized.every((id, idx) => id === selectedDatasetIds[idx])) {
+      return;
+    }
+    // P2-52：切换数据集集合时取消在途查询，旧数据集的迟到响应不再覆盖展示
     queryAbortRef.current?.abort();
-    setDatasetId(next);
+    setSelectedDatasetIds(normalized);
     setPaging(null);
     setQueryError(null);
     setErrorCode(null);
@@ -110,8 +124,17 @@ export default function App() {
   async function uploadFile(file: File) {
     setQueryError(null);
     setErrorCode(null);
+    const lowerName = file.name.toLowerCase();
+    const isBatchSource = lowerName.endsWith(".xlsx") || lowerName.endsWith(".sqlite") || lowerName.endsWith(".db");
     try {
-      const uploaded = await uploadDatasetLive(file);
+      let nextSelected: string[];
+      if (isBatchSource) {
+        const imported = await uploadDatasetBatchLive(file);
+        nextSelected = imported.data.datasets.map((item) => item.id).slice(0, 10);
+      } else {
+        const uploaded = await uploadDatasetLive(file);
+        nextSelected = [uploaded.data.id];
+      }
       const ds = await listDatasetsLive();
       setDatasets(ds.data);
       // P2-52 同源：上传成功同样切换数据集，取消在途查询避免旧数据集结果覆盖展示
@@ -121,11 +144,26 @@ export default function App() {
         setPhase("idle");
         setResult(emptyResult);
       }
-      setDatasetId(uploaded.data.id);
+      if (nextSelected.length > 0) {
+        setSelectedDatasetIds(nextSelected);
+      }
     } catch (error) {
       const code = error instanceof V1ApiError ? error.code : "SERVICE_UNAVAILABLE";
       setQueryStatus("error");
       setQueryError(error instanceof Error ? error.message : "上传失败");
+      setErrorCode(code);
+    }
+  }
+
+  async function saveRelations(items: TableRelationInput[]) {
+    setQueryError(null);
+    setErrorCode(null);
+    try {
+      const saved = await saveRelationsLive(items, selectedDatasetIds);
+      setApi((current) => ({ ...current, relations: saved.data }));
+    } catch (error) {
+      const code = error instanceof V1ApiError ? error.code : "SERVICE_UNAVAILABLE";
+      setQueryError(error instanceof Error ? error.message : "保存表间关联失败");
       setErrorCode(code);
     }
   }
@@ -176,7 +214,7 @@ export default function App() {
     }, 650);
 
     try {
-      const live = await runQueryV1Live(trimmed, nextPage, DEFAULT_PAGE_SIZE, datasetId, controller.signal);
+      const live = await runQueryV1Live(trimmed, nextPage, DEFAULT_PAGE_SIZE, selectedDatasetIds, controller.signal);
       if (controller.signal.aborted) return;
       const nextResult = toQueryResponse(live.data);
       setResult(nextResult);
@@ -211,17 +249,22 @@ export default function App() {
       window.clearInterval(phaseTimer);
       setPhase((current) => current === "execute" || current === "schema" || current === "generate" || current === "validate" ? "complete" : current);
     }
-  }, [api.health, datasetId, question]);
+  }, [api.health, question, selectedDatasetIds]);
 
   const live = Boolean(api.health?.database_ready && api.health.llm_configured);
   // P1-22：401 时聚焦侧栏 Key 输入框并提示重新粘贴
   const authRequired = api.status === 401 || api.code === "AUTH_REQUIRED" || errorCode === "AUTH_REQUIRED";
+  const singleDatasetLabel = selectedDatasetIds.length > 1
+    ? `联合查询（${selectedDatasetIds.length} 张表）`
+    : selectedDatasetIds[0] === "orders"
+      ? "电商订单分析"
+      : (datasets.find((d) => d.id === selectedDatasetIds[0])?.name ?? api.schema?.table_name ?? selectedDatasetIds[0]);
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand"><BrandMark /><strong>DataQuery</strong><span>Copilot</span></div>
-        <div className="topbar__context"><span>工作区</span><i>/</i><strong>电商订单分析</strong></div>
+        <div className="topbar__context"><span>工作区</span><i>/</i><strong>{singleDatasetLabel}</strong></div>
         <div className="topbar__actions">
           <span className={`connection-pill ${api.error || !live ? "is-offline" : ""}`}><i />{api.error ? apiErrorLabel(api.code) : live ? "API 已连接" : "等待配置"}</span>
           <button className="icon-button" type="button" onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")} aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"} title={theme === "dark" ? "浅色主题" : "深色主题"}><ThemeIcon /></button>
@@ -231,7 +274,7 @@ export default function App() {
       </header>
 
       <div className="workspace">
-        <Sidebar api={api} history={history} onHistorySelect={(item) => void submitQuery(item.question)} onRefresh={() => void refreshOverview()} apiKey={apiKey} onApiKeyChange={changeApiKey} authRequired={authRequired} datasets={datasets} datasetId={datasetId} onDatasetChange={changeDataset} onUploadFile={(file) => void uploadFile(file)} />
+        <Sidebar api={api} history={history} onHistorySelect={(item) => void submitQuery(item.question)} onRefresh={() => void refreshOverview()} apiKey={apiKey} onApiKeyChange={changeApiKey} authRequired={authRequired} datasets={datasets} selectedDatasetIds={selectedDatasetIds} onSelectedDatasetsChange={changeSelectedDatasets} onSaveRelations={saveRelations} onUploadFile={(file) => void uploadFile(file)} />
         <main className="main-stage">
           <QueryComposer question={question} status={queryStatus} phase={phase} live={live} onQuestionChange={setQuestion} onSubmit={() => void submitQuery()} />
           <ResultsPanel result={result} status={queryStatus} phase={phase} error={queryError} paging={paging} onPageChange={(page) => void submitQuery(question, page)} errorCode={errorCode} />
