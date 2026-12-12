@@ -1,0 +1,372 @@
+# DataQuery-Copilot 优化技术方案（Engineering Spec）
+
+> **状态**：待评审 / 实施规格基线
+> **受众**：代码实现 Agent 与工程维护者
+> **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
+> **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
+
+---
+
+## 1. 全局约束与工程红线（Global Constraints）
+
+1. **运行时与依赖增量**：
+   - 保持 Python `>= 3.10`、SQLite 本地存储。
+   - Phase 1 仅新增纯 Python 依赖 `sqlglot>=25.0.0`（写入 `pyproject.toml` 与 `requirements.txt`）；Phase 3 可选新增 `[project.optional-dependencies] mcp = ["mcp>=1.0.0"]`。
+   - **严禁引入** PostgreSQL、pgvector、Redis 或重型 Agent 图编排框架。
+2. **契约向后兼容**：
+   - `/api/v1/*` 现有响应信封（`ApiEnvelope`）、错误码与字段语义严格保持向后兼容；新增返回字段仅允许为向后兼容的可选字段，现有单测（252 个）与前端渲染链路不得破坏。
+3. **可灰度与可回滚开关**：
+   - 所有核心引擎新机制必须支持环境变量开关与 `QueryEngine` 构造参数覆盖（默认开启，设为 `"0"` / `False` 时退回旧行为）：
+     - `DQC_SCHEMA_PROFILE_ENABLED`（默认 `"1"`）
+     - `DQC_SQLGLOT_GUARD_ENABLED`（默认 `"1"`）
+     - `DQC_EMPTY_PROBE_ENABLED`（默认 `"1"`）
+4. **安全纵深原则**：
+   - AST 静态校验与 SQLite `set_authorizer` 表白名单必须双层并存；所有探针 SQL 必须强制走 `DataLoader.execute_query(..., allowed_tables=(self.table_name,))`，继承 `query_timeout` 与 `max_rows` 边界。
+5. **仓库规范（`AGENTS.md`）**：
+   - 每个独立优化单元/阶段完成均需补充或更新单元测试，全量 `pytest` / `vitest` / 构建验证通过后再创建对应 Git Commit。
+
+---
+
+## 2. 升级后核心执行流水线
+
+```mermaid
+flowchart TD
+    IN["请求入口: CLI / API v1 / MCP"] --> KIND{"操作类型"}
+
+    KIND -- "数据导入 / 上传" --> DTYPE["optimize_dataframe_dtypes(df)"]
+    DTYPE --> TOSQL["SQLite df.to_sql(replace)"]
+    TOSQL --> PROF["DataLoader.profile_table(table, sample_rows=1000)"]
+    PROF --> META["持久化 datasets.profile_json (API路径)"]
+
+    KIND -- "自然语言查询 QueryEngine.ask" --> CTX["组装上下文: Schema + Profile + Glossary"]
+    CTX --> GEN["LLMClient.generate_sql()"]
+    GEN --> UNANS{"命中 -- UNANSWERABLE: ?"}
+    UNANS -- "是" --> ERR_UNANS["返回 error_code=UNANSWERABLE_QUESTION"]
+
+    UNANS -- "否" --> GUARD1{"sql_guard.check_read_query()"}
+    GUARD1 -- "非单条只读/含写锁节点" --> ERR_REJ["返回 error_code=SQL_REJECTED (422)"]
+
+    GUARD1 -- "只读通过" --> GUARD2{"sql_guard.check_schema_names()"}
+    GUARD2 -- "存在未知表/列" --> FIX["LLMClient.fix_sql() (含拼写建议/探针诊断)"]
+
+    GUARD2 -- "名称通过" --> EXEC["DataLoader.execute_query(allowed_tables=...)"]
+    EXEC -- "TimeoutError" --> ERR_TO["返回 error_code=EXECUTION_TIMEOUT (504)"]
+    EXEC -- "DatabaseError / PermissionError" --> FIX
+
+    EXEC -- "返回原始 df" --> PROBE_CHK{"OPT-03 should_probe_empty_result(stmt, df)?"}
+    PROBE_CHK -- "是 且 empty_probed=False 且 attempt < max_retries" --> PROBE["empty_probe.probe_filters() (最多4谓词)"]
+    PROBE --> FIX
+    FIX --> GUARD1
+
+    PROBE_CHK -- "否 或 已探查过" --> CLEAN["DataCleaner 清洗 (可选)"]
+    CLEAN --> VIZ["Visualizer.detect_chart_type(df)"]
+    VIZ --> RET["返回结果 + 元信息"]
+```
+
+### 重试预算与防死循环规则
+- `max_retries`（默认 `2`，API 上限 `3`）为总修正预算上限，**`check_schema_names` 拦截与 `empty_probe` 触发均计入并受限于 `attempt < max_retries`**。
+- 若 `sql_guard.check_read_query()` 判定非只读或含危险节点，**立即终止并返回 `SQL_REJECTED`**，不进入 `fix_sql` 重试。
+- `empty_probe` 单次 `ask()` 最多执行 **1 次**（由局部变量 `empty_probed: bool` 控制）；探针反馈后若 `fix_sql()` 输出的新 SQL 经规范化（去多余空白/末尾分号/统一大小写比较关键词之外文本等价）与上一条一致，视为模型确认空结果，直接放行返回 `df`。
+- `should_probe_empty_result()` 必须在 `DataCleaner` 执行**之前**对原始执行返回的 `df` 进行判定。
+
+---
+
+## 3. 逐项工程技术规格
+
+### OPT-01（P0）：Schema 富上下文 Profiling 与入库路径统一
+
+#### 3.1.1 针对文件与改动范围
+- 修改：`src/data_loader.py`（`load_csv`、`load_excel`、`_optimize_dtypes`、`get_schema_text`）
+- 修改：`api/datasets.py`（`init_dataset_tables`、`register_upload`、`get_dataset_profile`）
+- 修改：`src/query_engine.py`（`ask` 中获取 `schema_text` 时透传 profile 开关/缓存）
+
+#### 3.1.2 统一类型优化规格
+将 `DataLoader._optimize_dtypes(df)` 提取为独立纯函数 `optimize_dataframe_dtypes(df: pd.DataFrame) -> pd.DataFrame`（原 `_optimize_dtypes` 保留作为委托方法兼容旧调用）：
+1. 对 `object` / `string` 列尝试 `pd.to_datetime(series, errors="raise")`（注：保留现有兼容性或限定仅当无全纯数字冲突时转换）。
+2. **前导零字符串保护**：在尝试 `pd.to_numeric(series, errors="raise")` 前，检查非空字符串样本中是否存在以 `"0"` 开头且长度 `> 1` 且不含小数点的值（如 `"00123"`）；若存在，保持原字符串类型避免丢失编号前导零。
+3. 在 `api/datasets.py` 的 `register_upload()` 读取 CSV/XLSX 之后、`df.to_sql()` 之前，显式调用 `df = optimize_dataframe_dtypes(df)`，消除 CLI 与 Web 上传入库差异。
+
+#### 3.1.3 表级 Profiling 数据结构与算法
+在 `DataLoader` 新增 `profile_table(self, table_name: str, sample_rows: int = 1000) -> dict[str, Any]`：
+- 校验 `self.validate_table_name(table_name)`。
+- 查询总行数：`SELECT COUNT(*) FROM "{table_name}"`。
+- 采样数据：`SELECT * FROM "{table_name}" LIMIT {int(sample_rows)}`（经 `execute_query(..., allowed_tables=(table_name,), max_rows=sample_rows)`）。
+- 逐列计算画像（返回 JSON-serializable 结构）：
+  ```json
+  {
+    "table_name": "orders",
+    "row_count": 5000,
+    "sampled_rows": 1000,
+    "columns": [
+      {
+        "name": "category",
+        "type": "TEXT",
+        "null_ratio": 0.0,
+        "is_all_null": false,
+        "distinct_count": 4,
+        "distinct_ratio": 0.004,
+        "is_unique": false,
+        "sample_values": ["电子产品", "服装", "家居", "食品"],
+        "min_value": null,
+        "max_value": null,
+        "date_sample": null
+      }
+    ]
+  }
+  ```
+- 各字段判定规则：
+  1. `is_all_null`：若采样非空行数为 `0` 且 `row_count > 0`，补一条 `SELECT 1 FROM "{table}" WHERE "{col}" IS NOT NULL LIMIT 1`；仍无行则置 `True`（空表 `row_count == 0` 时置 `False`）。
+  2. `distinct_ratio`：`distinct_count / non_null_sample_count`（非空样本数为 0 时为 `0.0`）；当 `non_null_sample_count >= 20` 且 `distinct_ratio >= 0.95` 时，`is_unique = True`（供 Prompt 标识主键/唯一列，并预留给后续多表 JOIN 扇出检测）。
+  3. `sample_values`：仅当列非数值、非全空、非 `is_unique`、且样本平均字符串长度 `<= 60`、且 `1 <= distinct_count <= 20` 时提取，按出现频次降序取前 **8** 个非空值，单个值超 40 字符截断并追加 `"..."`。
+  4. `min_value` / `max_value`：数值列记录采样最小/最大值（转为 Python `int`/`float`）。
+  5. `date_sample`：列类型为日期或采样非空值中 >= 80% 匹配常见日期时间格式时，取 1 个代表性原始字符串样例。
+
+#### 3.1.4 Schema 渲染与持久化
+- `DataLoader.get_schema_text(self, table_name: str = "orders", include_profile: bool = True, profile: dict | None = None) -> str`：
+  - `include_profile=False` 或 `DQC_SCHEMA_PROFILE_ENABLED == "0"` 时，输出与改造前完全一致的精简格式。
+  - `include_profile=True` 时，若未传入 `profile` 则调用 `self.profile_table(table_name)`；当表列数 `> 40` 时，单列枚举上限缩减为前 4 个以防 Token 溢出。
+- `api/datasets.py` 持久化：
+  - `init_dataset_tables(db_path)` 执行幂等迁移：检查 `PRAGMA table_info(datasets)`，若无 `profile_json` 列则执行 `ALTER TABLE datasets ADD COLUMN profile_json TEXT`。
+  - `register_upload()` 入库后立即生成 `profile_json` 写入 `datasets` 表；提供 `get_dataset_profile(db_path, table_name) -> dict | None` 供 `api/services.py` / `QueryEngine` 零扫描读取。
+
+---
+
+### OPT-02（P0）：基于 `sqlglot` 的 AST 只读安全校验 + 执行前幻觉纠错
+
+#### 3.2.1 针对文件与依赖
+- 新增：`src/sql_guard.py`
+- 修改：`pyproject.toml`、`requirements.txt`（追加 `sqlglot>=25.0.0`）
+- 修改：`src/llm_client.py`（`validate_sql`）、`src/query_engine.py`（`ask` 校验流）
+
+#### 3.2.2 `src/sql_guard.py` 接口规格
+```python
+@dataclass(frozen=True)
+class GuardResult:
+    valid: bool
+    statement: exp.Expression | None = None
+    problems: tuple[str, ...] = ()
+    is_security_violation: bool = False  # True -> SQL_REJECTED(422); False -> 可走 fix_sql
+```
+
+1. **`check_read_query(sql: str, dialect: str = "sqlite") -> GuardResult`**：
+   - 空字符串或仅空白 -> `valid=False, is_security_violation=True, problems=("SQL 为空",)`。
+   - 调用 `sqlglot.parse(sql, read=dialect)`：
+     - 捕获 `sqlglot.errors.ParseError` -> 返回 `valid=False, is_security_violation=False`（语法解析错误允许进 `fix_sql` 自愈，除非同时命中底层安全规则）。
+     - `statements = [s for s in parsed if s is not None]`；若 `len(statements) != 1` -> `valid=False, is_security_violation=True, problems=("仅允许单条 SQL 语句",)`。
+     - `stmt = statements[0]`；若 `not isinstance(stmt, exp.Query)` -> `valid=False, is_security_violation=True, problems=("仅允许 SELECT 或 WITH ... SELECT 查询",)`。
+   - 遍历 `stmt.walk()`（即检查所有嵌套子节点）：
+     - 禁止 AST 节点类型元组 `_WRITING_NODES = (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create, exp.Drop, exp.Alter, exp.Command, exp.Into, exp.Lock, exp.Pragma)`。
+     - 禁止危险函数调用：`exp.Func` 且小写函数名在 `{"load_extension", "fts3_tokenizer", "writefile", "edit"}` 中。
+     - 若命中上述任一节点/函数 -> `valid=False, is_security_violation=True`。
+
+2. **`check_schema_names(statement: exp.Expression, table_columns: dict[str, list[str]], allowed_tables: Sequence[str] | None = None) -> list[str]`**：
+   - 收集派生表别名：`derived = {cte.alias_or_name.lower() for cte in statement.find_all(exp.CTE)} | {sq.alias.lower() for sq in statement.find_all(exp.Subquery) if sq.alias}`。
+   - 收集输出别名：`output_aliases = {a.alias.lower() for a in statement.find_all(exp.Alias) if a.alias}`。
+   - 构建表映射 `table_map = {k.lower(): [c.lower() for c in cols] for k, cols in table_columns.items()}`；内置只读系统表 `{"sqlite_master", "sqlite_temp_master"}` 放行。
+   - 检查 `exp.Table`：跳过 `name in derived` 及系统元表；若不在 `allowed_tables`（当提供时）或不在 `table_map` 中，报告 `Unknown table: {name}{_suggest(name, candidate_tables)}`。
+   - 检查 `exp.Column`：跳过 `exp.Star`；
+     - **限定列**（`column.table` 非空）：若限定符属于 `derived` 或不在当前查询物理表别名表中，跳过；否则核对物理表对应列集，缺失则报 `Unknown column: {column.table}.{name}{_suggest(name, valid_cols)}`。
+     - **非限定列**（`column.table` 为空）：**仅当 `not derived` 且 `name.lower() not in output_aliases` 且查询中所有物理表均已解析**时才检查，缺失则报 `Unknown column: {name}{_suggest(name, all_known_cols)}`（有 CTE/子查询时保守跳过防误报）。
+   - `_suggest(name, options)` 使用 `difflib.get_close_matches(name.lower(), options, n=3, cutoff=0.5)`，命中时拼接 ` (did you mean: col1, col2?)`。
+
+#### 3.2.3 兼容与集成
+- `LLMClient.validate_sql(self, sql: str) -> bool`：当 `DQC_SQLGLOT_GUARD_ENABLED != "0"` 时调用 `check_read_query(sql)`，当且仅当 `res.valid` 为 `True` 且 `not res.is_security_violation` 返回 `True`（保留解析错误由执行层或 `fix_sql` 捕获的兼容逻辑，注：非法语句如 `DROP TABLE`/`INSERT`/多语句必须返回 `False`）。
+- `QueryEngine.ask()`：在 `validate_sql` 通过后、调用 `execute_query` 前，构建 `{self.table_name: col_names}` 调用 `check_schema_names()`；若返回非空 `problems`，不执行 SQLite，直接将其拼入 `error_str` 触发 `fix_sql()`（计入 `retries`）。
+
+---
+
+### OPT-03（P0）：空结果过滤条件自动探针
+
+#### 3.3.1 针对文件与接口
+- 新增：`src/empty_probe.py`
+- 修改：`src/query_engine.py`（`ask` 方法）
+
+#### 3.3.2 `src/empty_probe.py` 核心规格
+```python
+@dataclass(frozen=True)
+class ProbeFinding:
+    column: str
+    predicate_sql: str
+    matched_zero: bool
+    hint: str  # 例: "该列实际常见值示例: ['华东', '华北', '华南']" 或 "数值/日期范围: 2025-01-01 ~ 2025-06-30"
+```
+
+1. **`should_probe_empty_result(statement: exp.Expression, df: pd.DataFrame) -> bool`**：
+   - 首先检查 `statement` 是否为 `exp.Select` 且至少含有一个非空过滤条件（`statement.args.get("where")` 或 `statement.args.get("having")`）。无过滤条件返回 `False`。
+   - **条件 A（0 行结果）**：`df is not None and len(df) == 0` -> 返回 `True`。
+   - **条件 B（空聚集单行）**：`df is not None and len(df) == 1` 且 `not statement.args.get("group")`；检查 `SELECT` 所有投影表达式去除别名后均为聚合表达式（不含窗口函数与裸列），且 `df.iloc[0]` 所有单元格满足：`pd.isna(val)` 或（对应表达式为裸 `exp.Count` 且 `val == 0`）-> 返回 `True`。
+
+2. **`extract_filter_predicates(statement: exp.Expression, max_filters: int = 4) -> list[dict]`**：
+   - 从 `where` 与 `having` 节点中遍历二元比较/范围/集合谓词：`exp.EQ`, `exp.In`, `exp.Like`, `exp.ILike`, `exp.GT`, `exp.GTE`, `exp.LT`, `exp.LTE`, `exp.Between`。
+   - 仅保留“一侧为单物理 `exp.Column`、另一侧为 `exp.Literal`（或字面量列表），且内部不含 `exp.Subquery`/`exp.Select`/`exp.Window`”的谓词。
+   - 去重并截断至 `max_filters=4`。
+
+3. **`probe_filters(loader: DataLoader, table_name: str, predicates: list[dict]) -> list[ProbeFinding]`**：
+   - 使用 `loader.validate_table_name(table_name)`；每次探测调用 `loader.execute_query(probe_sql, max_rows=20, allowed_tables=(table_name,))`。
+   - 对每个谓词执行存在性探测：`SELECT 1 FROM "{table}" WHERE {predicate_sql} LIMIT 1`。
+   - 若返回 0 行：
+     - 文本等值/LIKE 谓词：若提取出字面量字符串 `kw`，先试探大小写忽略模糊匹配 `SELECT DISTINCT "{col}" FROM "{table}" WHERE LOWER(CAST("{col}" AS TEXT)) LIKE ? LIMIT 10`（注：使用转义字面量拼接或参数安全转义单引号）；若仍为 0 行，回退查询 `SELECT DISTINCT "{col}" FROM "{table}" WHERE "{col}" IS NOT NULL LIMIT 10`。
+     - 范围/数值/日期比较：查询 `SELECT MIN("{col}") AS min_val, MAX("{col}") AS max_val FROM "{table}" WHERE "{col}" IS NOT NULL`。
+   - 单谓词探测抛异常时捕获并跳过，不得中断主查询链路。
+
+4. **`format_probe_feedback(findings: list[ProbeFinding]) -> str`**：
+   - 仅对 `matched_zero=True` 的条目生成可读诊断文本，汇总每个失效条件及对应列真实值样本/极值范围，提醒模型检查大小写、别名、缩写或类型匹配问题。
+
+#### 3.3.3 `QueryEngine.ask()` 集成与收敛逻辑
+- `QueryEngine.__init__()` 增加 `enable_empty_probe: Optional[bool] = None`（`None` 时读环境变量 `DQC_EMPTY_PROBE_ENABLED != "0"`）。
+- `ask()` 结果字典新增向后兼容字段 `"probed": False`（未触发为 `False`，触发并至少发回一次诊断为 `True`）。
+- 规范化对比辅助 `_normalize_sql_for_compare(sql: str) -> str`（压缩空白、去末尾分号、小写关键字外等价标准化）；若探针触发 `fix_sql()` 后返回的新 SQL 规范化后与原 SQL 相同，立即停止进一步修正并接受原结果。
+
+---
+
+### OPT-04（P1）：Prompt 精简重构与数据集级业务口径 Glossary
+
+#### 3.4.1 针对文件与范围
+- 修改：`src/llm_client.py`（`_build_system_prompt`、`generate_sql`、`fix_sql` 支持可选 `glossary_text`）
+- 修改：`src/query_engine.py`（透传 `glossary_text`、识别 `-- UNANSWERABLE:`）
+- 修改：`api/datasets.py`、`api/models.py`、`api/main.py`、`api/services.py`
+
+#### 3.4.2 System Prompt 规格
+- 删除硬编码 `orders / category / amount` 示例。
+- 新 System Prompt 模板结构：
+  1. 角色与方言声明（SQLite 只读专家）；
+  2. `{schema_text}`（OPT-01 渲染的 Schema + Profiling）；
+  3. `{glossary_section}`（仅当 `glossary` 非空时插入 `业务口径与术语定义 (GLOSSARY): ...`）；
+  4. 精简规则：
+     - 仅单条 `SELECT` / `WITH ... SELECT`；日期用 `strftime()` / `date()`；
+     - **输出列形状**：只 `SELECT` 问题明确请求的列，按提问出现顺序排列；未要求统计汇总或 Top-N 时不擅自加 `GROUP BY` / `LIMIT`；
+     - **口径优先**：命中 `GLOSSARY` 术语时严格按其 `sql_expr` / 定义计算；
+     - **不可回答边界**：当问题所需核心实体或度量在表结构及 `GLOSSARY` 中均完全缺失且无法映射时，禁止编造列名，严格返回单行注释 `-- UNANSWERABLE: <简要缺失原因>`。
+- `QueryEngine` 检测到 `sql.strip().upper().startswith("-- UNANSWERABLE:")` 时：设置 `result["error_code"] = "UNANSWERABLE_QUESTION"`、`result["error"] = <原因文本>`，不计入 `SQL_REJECTED`，不浪费重试；API 层 `_ENGINE_ERROR_CODES` 将 `UNANSWERABLE_QUESTION` 映射为 HTTP `422`（新增 `ErrorCode.UNANSWERABLE_QUESTION` 或复用并同步文档）。
+
+#### 3.4.3 `dataset_glossary` 表与接口规格
+- DDL（在 `init_dataset_tables` 初始化）：
+  ```sql
+  CREATE TABLE IF NOT EXISTS dataset_glossary (
+      id TEXT PRIMARY KEY,
+      dataset_id TEXT NOT NULL,
+      term TEXT NOT NULL,
+      definition TEXT NOT NULL,
+      sql_expr TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      UNIQUE(dataset_id, term)
+  );
+  ```
+- 容量约束：单 `dataset_id`（默认表传 `"orders"`）上限 **30** 条术语；`term <= 60` 字符、`definition <= 200` 字符、`sql_expr <= 200` 字符。
+- HTTP 路由（均挂 `require_api_key`）：
+  - `GET /api/v1/datasets/{dataset_id}/glossary` -> 返回 `ApiEnvelope[list[GlossaryItem]]`
+  - `PUT /api/v1/datasets/{dataset_id}/glossary` -> 整体替换或 upsert 术语列表，校验长度与数量上限（超限 422）。
+
+---
+
+### OPT-05（P1）：可视化图表类型识别修复与趋势图增强
+
+#### 3.5.1 针对文件
+- 修改：`src/visualizer.py`（`detect_chart_type`、`line_chart`、新增 `_is_temporal_series`）
+
+#### 3.5.2 精确判定规则
+1. **`_is_temporal_series(cls, series: pd.Series) -> bool`**：
+   - `pd.api.types.is_datetime64_any_dtype(series)` -> `True`；
+   - 否则若非数值类型（`not cls._is_numeric(series)`）：取非空值转为 `str.strip()`，若 `nunique < 2` 返回 `False`；取前 100 个非空样本，若 100% 匹配以下正则之一则返回 `True`：
+     - `^\d{4}-\d{2}$`
+     - `^\d{4}-\d{2}-\d{2}$`
+     - `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$`
+     - `^\d{4}/Q[1-4]$`
+     - `^\d{4}-W\d{2}$`
+2. **`detect_chart_type(cls, df: pd.DataFrame) -> str` 分支顺序**：
+   - `num_cols == 2`：
+     - `_is_temporal_series(col0)` 且 `_is_numeric(col1)` -> `"line"`
+     - `not _is_numeric(col0)` 且 `_is_numeric(col1)` 且 `len(df) <= 30` -> `"bar"`
+     - `_is_numeric(col0)` 且 `_is_numeric(col1)` -> `"scatter"`
+   - `num_cols == 1`：
+     - `not _is_numeric(col0)` 且 `len(df) <= 10` -> `"pie"`
+   - `num_cols > 2`：
+     - 有至少 1 个后续数值列 `has_numeric = any(cls._is_numeric(df[c]) for c in df.columns[1:])`：
+       - 若 `_is_temporal_series(col0)` 且 `has_numeric` -> `"line"`
+       - 若 `not _is_numeric(col0)` 且 `has_numeric` 且 `len(df) <= 30` -> `"bar"`
+   - 兜底 -> `"table"`。
+3. **`line_chart()` 渲染修复**：
+   - 当 `len(df) > 12` 时，按步长 `step = max(1, len(df) // 10)` 设置可见 X 轴刻度标签索引，防止长序列时间文字重叠。
+
+---
+
+### OPT-06（P1）：Text-to-SQL Execution Accuracy 离线回归评测基准
+
+#### 3.6.1 针对文件（全部新增）
+- `eval/README.md`
+- `eval/datasets/orders_bench.json`（30–50 道分级评测题）
+- `eval/run_eval.py`
+
+#### 3.6.2 评测集与比对引擎规格
+- 题目 JSON Schema：
+  ```json
+  {
+    "id": "q_enum_01",
+    "category": "enum_mismatch",
+    "question": "统计电子类商品的总销售额",
+    "gold_sql": "SELECT SUM(amount) FROM orders WHERE category = '电子产品'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  }
+  ```
+- 6 大评测分类：`basic_agg`、`filtered_query`、`temporal_trend`、`enum_mismatch`、`glossary_metric`、`unanswerable`。
+- 确定性结果集比对（`results_match(gold_df, pred_df, order_sensitive: bool, tol: float = 1e-4) -> bool`）：
+  - 行列维度不一致直接 `False`；
+  - 忽略列别名，按列位置对齐；
+  - 数值按 `abs(a - b) <= tol` 比较，`NaN`/`None` 同视为 `None`；
+  - `order_sensitive=False` 时对规范化后的行元组列表排序后对比（multiset 语义）。
+- CLI 接口：
+  - `python -m eval.run_eval --mode compare --dataset eval/datasets/orders_bench.json --out eval/reports/latest.json`
+  - `--mode baseline`（关闭 OPT-01~04）、`--mode enhanced`（全开）、`--mode compare`（双臂同模型对照并打印 Fixed / Regressed 题目清单与分项指标）。
+
+---
+
+### OPT-07（P2，可选）：只读 MCP Server 能力开放
+
+#### 3.7.1 针对文件
+- 新增：`mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`
+- 修改：`pyproject.toml`（可选依赖 `mcp` 与 `[project.scripts]` 入口 `dataquery-mcp = "mcp_server.server:main"`）
+
+#### 3.7.2 工具契约（全部只读）
+基于 `mcp.server.fastmcp.FastMCP("dataquery-copilot")` 实现 4 个工具，底层强制通过 `DataLoader` 白名单与 `V1_MAX_ROWS=100` 截断：
+1. `list_datasets() -> list[dict]`：返回默认表 `orders` 及 `datasets` 表已注册数据集列表。
+2. `describe_dataset(dataset_id: str = "orders") -> dict`：返回表结构、Profiling 摘要及配置好的 `dataset_glossary`。
+3. `check_answerable(question: str, dataset_id: str = "orders") -> dict`：基于表列名、Profiling 样本及 Glossary 做轻量可行性预判与缺失字段提示。
+4. `ask_dataset(question: str, dataset_id: str = "orders", clean_result: bool = True) -> dict`：执行 `QueryEngine.ask()`，返回 `sql`、`columns`、`rows`（截断至 100 行）、`row_count`、`truncated`、`chart_hint`、`execution_time`、`probed`。
+
+---
+
+## 4. 分阶段文件矩阵、测试清单与验收命令
+
+### Phase 1（P0）：OPT-01 + OPT-02 + OPT-03
+| 类型 | 文件 | 核心测试点（`tests/`） |
+| :--- | :--- | :--- |
+| Create | `src/sql_guard.py`、`src/empty_probe.py`、`tests/test_sql_guard.py`、`tests/test_empty_probe.py` | 多语句/嵌套写节点/扩展函数拦截；CTE/子查询别名不误报；`did you mean` 建议；0 行 & 纯聚合 `0/NULL` 触发；单次探针与等价 SQL 收敛 |
+| Modify | `pyproject.toml`、`requirements.txt`、`src/data_loader.py`、`src/llm_client.py`、`src/query_engine.py`、`api/datasets.py` | 前导零保护；`profile_table` 低基数/全 NULL/截断；Web 上传调用 `optimize_dataframe_dtypes` 与 `profile_json` 迁移；`QueryEngine` 全链路集成 |
+
+### Phase 2（P1）：OPT-04 + OPT-05 + OPT-06
+| 类型 | 文件 | 核心测试点（`tests/`） |
+| :--- | :--- | :--- |
+| Create | `eval/README.md`、`eval/datasets/orders_bench.json`、`eval/run_eval.py`、`tests/test_glossary.py`、`tests/test_eval_runner.py` | Glossary CRUD 与上限校验；`-- UNANSWERABLE:` 识别与 422 映射；确定性结果集比对（顺序无关/浮点容差） |
+| Modify | `src/llm_client.py`、`src/query_engine.py`、`src/visualizer.py`、`api/datasets.py`、`api/main.py`、`api/models.py`、`api/services.py`、`api/errors.py` | System Prompt 无硬编码 `orders`；`YYYY-MM` / `YYYY-MM-DD` 识别为 `line`；多列纯文本不误判 `bar` |
+
+### Phase 3（P2）：OPT-07
+| 类型 | 文件 | 核心测试点（`tests/`） |
+| :--- | :--- | :--- |
+| Create | `mcp_server/__init__.py`、`mcp_server/server.py`、`mcp_server/README.md`、`tests/test_mcp_server.py` | 4 个只读工具响应结构；数据集隔离；超 100 行截断；无写操作暴露 |
+
+### 每阶段交付验收命令（Windows PowerShell）
+```powershell
+python -m pytest tests/ -v; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+ruff check src/ api/ eval/ tests/; python -m mypy src/ api/
+cd frontend; npm test; npm run build; cd ..
+```
+
+---
+
+## 5. Non-Goals 与未来演进预留
+
+1. **Non-Goals**：不引入 Postgres/pgvector/Redis；不改用高延迟多轮 ReAct Agent；暂不内置企业级 SSO/RBAC；暂不做跨多数据集自动外键图谱编译。
+2. **多表 JOIN 扇出检测预留**：OPT-01 已在列画像中采集 `distinct_ratio` 与 `is_unique`。当未来扩展多表联合查询时，可直接基于 `sqlglot.optimizer.scope.traverse_scope` 移植 `NVIDIA/auto-ontology` 的 `fanout.py`，拦截 `SUM(主表金额) FROM 主表 JOIN 重复键明细表` 引起的统计膨胀。
