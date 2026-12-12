@@ -11,9 +11,77 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import pandas as pd
+
+_LEADING_ZERO_CODE_RE = re.compile(r"0\d+")
+_DATE_SAMPLE_RE = re.compile(
+    r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?|\d{4}-\d{2})$"
+)
+_PROFILE_SAMPLE_MAX_VALUES = 8
+_PROFILE_WIDE_TABLE_COL_THRESHOLD = 40
+_PROFILE_WIDE_TABLE_MAX_VALUES = 4
+_PROFILE_MAX_VALUE_CHARS = 40
+_PROFILE_MAX_AVG_CHARS = 60
+
+
+def _has_leading_zero_code(series: pd.Series) -> bool:
+    """检查非空字符串是否包含前导零编号（如 '00123'），避免转为数值时丢失前导零。"""
+    for val in series.dropna().tolist():
+        text = str(val).strip()
+        if _LEADING_ZERO_CODE_RE.fullmatch(text):
+            return True
+    return False
+
+
+def optimize_dataframe_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """自动推断并优化 DataFrame 列类型（供 CLI 与 Web 上传共用）。
+
+    - 尝试将字符串列转为日期
+    - 尝试将字符串列转为数值（保留带前导零的编号字符串）
+    """
+    for col in df.columns:
+        is_str_col = df[col].dtype == "object" or isinstance(df[col].dtype, pd.StringDtype)
+        if not is_str_col:
+            continue
+
+        non_null = df[col].dropna()
+        if len(non_null) == 0:
+            continue
+
+        # 尝试转日期
+        try:
+            df[col] = pd.to_datetime(df[col], errors="raise")
+            continue
+        except (ValueError, TypeError):
+            pass
+
+        # 保留带前导零编号，不强转数值
+        if _has_leading_zero_code(non_null):
+            continue
+
+        # 尝试转数值
+        try:
+            df[col] = pd.to_numeric(df[col], errors="raise")
+        except (ValueError, TypeError):
+            pass
+
+    return df
+
+
+def _to_json_scalar(val: Any) -> Any:
+    if val is None or pd.isna(val):
+        return None
+    if hasattr(val, "item"):
+        return val.item()
+    return val
+
+
+def _clip_profile_str(text: str, limit: int = _PROFILE_MAX_VALUE_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "..."
 
 
 class DataLoader:
@@ -137,31 +205,8 @@ class DataLoader:
         return table_info
 
     def _optimize_dtypes(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        自动推断并优化数据类型
-        - 尝试将字符串列转为日期
-        - 尝试将字符串列转为数值
-        - 优化内存占用
-
-        注：pandas 2.x 已弃用 errors="ignore"，改为 errors="raise" + try/except，
-        转换失败时保持原列不变（行为与原先一致，但不再产生 FutureWarning）。
-        """
-        for col in df.columns:
-            # 尝试转日期
-            if df[col].dtype == "object":
-                try:
-                    df[col] = pd.to_datetime(df[col], errors="raise")
-                except (ValueError, TypeError):
-                    pass
-
-            # 尝试转数值
-            if df[col].dtype == "object":
-                try:
-                    df[col] = pd.to_numeric(df[col], errors="raise")
-                except (ValueError, TypeError):
-                    pass
-
-        return df
+        """委托共用类型推断与优化函数，保持向后兼容。"""
+        return optimize_dataframe_dtypes(df)
 
     def get_table_info(self, table_name: str = "orders") -> dict:
         """
@@ -194,22 +239,160 @@ class DataLoader:
             "columns": col_info,
         }
 
-    def get_schema_text(self, table_name: str = "orders") -> str:
-        """
-        获取表结构的文本描述，直接嵌入 prompt
+    def profile_table(self, table_name: str = "orders", sample_rows: int = 1000) -> dict[str, Any]:
+        """对指定表执行轻量采样画像（行数、低基数枚举、范围、日期格式、全空列、唯一性）。"""
+        self.validate_table_name(table_name)
+        if sample_rows < 1:
+            raise ValueError(f"sample_rows 必须为正整数，当前为: {sample_rows}")
 
-        格式:
-        表名: orders
-        列:
-        - order_id (INTEGER)
-        - order_date (TEXT)
-        - category (TEXT)
-        - amount (REAL)
-        """
         info = self.get_table_info(table_name)
-        lines = [f"表名: {info['table_name']}", "列:"]
-        for col in info["columns"]:
-            lines.append(f"  - {col['name']} ({col['type']})")
+        if not info["columns"]:
+            return {
+                "table_name": table_name,
+                "row_count": 0,
+                "sampled_rows": 0,
+                "columns": [],
+            }
+
+        cnt_df = self._execute_raw(
+            f'SELECT COUNT(*) AS cnt FROM "{table_name}"',
+            max_rows=1,
+            allowed_tables=(table_name,),
+        )
+        row_count = int(cnt_df.iloc[0]["cnt"]) if len(cnt_df) > 0 else 0
+        sample_df = self._execute_raw(
+            f'SELECT * FROM "{table_name}" LIMIT {int(sample_rows)}',
+            max_rows=sample_rows,
+            allowed_tables=(table_name,),
+        )
+        sample_len = len(sample_df)
+
+        col_profiles: list[dict[str, Any]] = []
+        for col_meta in info["columns"]:
+            col_name = col_meta["name"]
+            col_type = col_meta["type"]
+            series = (
+                sample_df[col_name]
+                if col_name in sample_df.columns
+                else pd.Series([], dtype="object")
+            )
+            non_null = series.dropna()
+            non_null_count = len(non_null)
+            null_ratio = round(1.0 - (non_null_count / sample_len), 4) if sample_len > 0 else 0.0
+
+            if row_count > 0 and non_null_count == 0:
+                col_escaped = col_name.replace('"', '""')
+                probe_df = self._execute_raw(
+                    f'SELECT 1 FROM "{table_name}" WHERE "{col_escaped}" IS NOT NULL LIMIT 1',
+                    max_rows=1,
+                    allowed_tables=(table_name,),
+                )
+                is_all_null = len(probe_df) == 0
+            else:
+                is_all_null = False
+
+            distinct_count = int(non_null.nunique()) if non_null_count > 0 else 0
+            distinct_ratio = (
+                round(distinct_count / non_null_count, 4) if non_null_count > 0 else 0.0
+            )
+            is_unique = bool(non_null_count >= 20 and distinct_ratio >= 0.95)
+
+            is_num = pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
+            min_value = _to_json_scalar(non_null.min()) if is_num and non_null_count > 0 else None
+            max_value = _to_json_scalar(non_null.max()) if is_num and non_null_count > 0 else None
+
+            date_sample: Optional[str] = None
+            if non_null_count > 0 and not is_num:
+                if pd.api.types.is_datetime64_any_dtype(series):
+                    date_sample = _clip_profile_str(str(non_null.iloc[0]))
+                else:
+                    str_vals = [str(v).strip() for v in non_null.tolist()]
+                    matched = [v for v in str_vals if _DATE_SAMPLE_RE.fullmatch(v)]
+                    if len(matched) >= 0.8 * len(str_vals):
+                        date_sample = _clip_profile_str(matched[0])
+
+            sample_values: list[str] = []
+            if (
+                not is_num
+                and not is_all_null
+                and not is_unique
+                and date_sample is None
+                and 1 <= distinct_count <= 20
+            ):
+                str_series = non_null.astype(str)
+                avg_len = float(str_series.str.len().mean()) if non_null_count > 0 else 0.0
+                if avg_len <= _PROFILE_MAX_AVG_CHARS:
+                    top_vals = str_series.value_counts().index.tolist()[:_PROFILE_SAMPLE_MAX_VALUES]
+                    sample_values = [_clip_profile_str(str(v)) for v in top_vals]
+
+            col_profiles.append({
+                "name": col_name,
+                "type": col_type,
+                "null_ratio": null_ratio,
+                "is_all_null": is_all_null,
+                "distinct_count": distinct_count,
+                "distinct_ratio": distinct_ratio,
+                "is_unique": is_unique,
+                "sample_values": sample_values,
+                "min_value": min_value,
+                "max_value": max_value,
+                "date_sample": date_sample,
+            })
+
+        return {
+            "table_name": table_name,
+            "row_count": row_count,
+            "sampled_rows": sample_len,
+            "columns": col_profiles,
+        }
+
+    def get_schema_text(
+        self,
+        table_name: str = "orders",
+        include_profile: Optional[bool] = None,
+        profile: Optional[dict[str, Any]] = None,
+    ) -> str:
+        """获取表结构的文本描述，直接嵌入 prompt。
+
+        开启 Profiling（默认，或受 DQC_SCHEMA_PROFILE_ENABLED 控制）时附带行数与列画像摘要。
+        """
+        use_profile = (
+            os.getenv("DQC_SCHEMA_PROFILE_ENABLED", "1") != "0"
+            if include_profile is None
+            else bool(include_profile)
+        )
+        info = self.get_table_info(table_name)
+        if not use_profile or not info["columns"]:
+            lines = [f"表名: {info['table_name']}", "列:"]
+            for col in info["columns"]:
+                lines.append(f"  - {col['name']} ({col['type']})")
+            return "\n".join(lines)
+
+        prof = profile if profile is not None else self.profile_table(table_name)
+        cols = prof.get("columns") or []
+        max_samples = (
+            _PROFILE_WIDE_TABLE_MAX_VALUES
+            if len(cols) > _PROFILE_WIDE_TABLE_COL_THRESHOLD
+            else _PROFILE_SAMPLE_MAX_VALUES
+        )
+        lines = [f"表名: {info['table_name']} (总行数: {prof.get('row_count', 0)})", "列:"]
+        for col in cols:
+            tags: list[str] = []
+            if col.get("is_all_null"):
+                tags.append("[ALL_NULL]")
+            else:
+                if col.get("is_unique"):
+                    tags.append("[unique]")
+                if col.get("date_sample"):
+                    tags.append(f'[date_sample: "{col["date_sample"]}"]')
+                if col.get("min_value") is not None and col.get("max_value") is not None:
+                    tags.append(f'[range: {col["min_value"]} .. {col["max_value"]}]')
+                samples = (col.get("sample_values") or [])[:max_samples]
+                if samples:
+                    quoted = ", ".join(f'"{s}"' for s in samples)
+                    tags.append(f"[values: {quoted}]")
+            suffix = f" {' '.join(tags)}" if tags else ""
+            lines.append(f"  - {col['name']} ({col['type']}){suffix}")
         return "\n".join(lines)
 
     def execute_query(
@@ -235,6 +418,16 @@ class DataLoader:
         limit = self.max_rows if max_rows is None else max_rows
         if limit < 1:
             raise ValueError(f"max_rows 必须为正整数，当前为: {limit}")
+        return self._execute_raw(sql, max_rows=limit, allowed_tables=allowed_tables)
+
+    def _execute_raw(
+        self,
+        sql: str,
+        max_rows: int,
+        allowed_tables: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """底层受限只读查询执行器（供 execute_query 与内部画像/元数据探查共用）。"""
+        limit = max_rows
 
         # P1-09：查询窗口表白名单（LLM 生成 SQL 的执行层防护）
         allowed: Optional[set] = None
@@ -275,7 +468,7 @@ class DataLoader:
             if denied_objects:
                 raise PermissionError(
                     f"SQL 被拒绝：引用了表白名单之外的数据库对象 {sorted(set(denied_objects))}，"
-                    f"本次查询仅允许访问表 {sorted(allowed)}"
+                    f"本次查询仅允许访问表 {sorted(allowed or ())}"
                 ) from e
             if isinstance(e, sqlite3.OperationalError) and "interrupted" in str(e).lower():
                 raise TimeoutError(

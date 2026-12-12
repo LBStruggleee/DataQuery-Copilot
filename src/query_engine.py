@@ -11,12 +11,20 @@ import time
 import logging
 from collections import OrderedDict
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 from tabulate import tabulate
 
 from .data_loader import DataLoader
 from .data_cleaner import DataCleaner
+from .empty_probe import (
+    extract_filter_predicates,
+    format_probe_feedback,
+    normalize_sql_for_compare,
+    probe_filters,
+    should_probe_empty_result,
+)
 from .llm_client import LLMClient
+from .sql_guard import GuardResult, check_read_query, check_schema_names
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +32,15 @@ logger = logging.getLogger(__name__)
 CACHE_MAX_ENTRIES = 100
 # JSONL 查询日志单文件大小上限，超过后轮转为 *.1
 LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _resolve_bool_flag(explicit: Optional[bool], env_name: str, default: bool = True) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.getenv(env_name)
+    if raw is None:
+        return default
+    return raw != "0"
 
 
 class QueryEngine:
@@ -35,11 +52,20 @@ class QueryEngine:
         table_name: str = "orders",
         enable_cache: bool = True,
         enable_log: bool = True,
+        enable_profile: Optional[bool] = None,
+        enable_sql_guard: Optional[bool] = None,
+        enable_empty_probe: Optional[bool] = None,
+        table_profile: Optional[dict] = None,
     ):
         self.loader = DataLoader(db_path)
         self.cleaner = DataCleaner()
         self.llm = LLMClient()
         self.table_name = table_name
+
+        self.enable_profile = _resolve_bool_flag(enable_profile, "DQC_SCHEMA_PROFILE_ENABLED", True)
+        self.enable_sql_guard = _resolve_bool_flag(enable_sql_guard, "DQC_SQLGLOT_GUARD_ENABLED", True)
+        self.enable_empty_probe = _resolve_bool_flag(enable_empty_probe, "DQC_EMPTY_PROBE_ENABLED", True)
+        self._table_profile = table_profile
 
         # 查询缓存：相同问题不重复调用 API，省成本 + 提速
         # OrderedDict 实现 LRU：命中即移到队尾，超限淘汰队首
@@ -107,7 +133,7 @@ class QueryEngine:
             logger.info("[缓存] 命中缓存，跳过 API 调用")
             return cached
 
-        result = {
+        result: dict[str, Any] = {
             "question": question,
             "sql": "",
             "data": None,
@@ -118,10 +144,18 @@ class QueryEngine:
             "error_code": None,
             "retries": 0,
             "from_cache": False,
+            "probed": False,
         }
 
-        # 1. 获取表结构
-        schema_text = self.loader.get_schema_text(self.table_name)
+        # 1. 获取表结构（OPT-01：附带轻量画像摘要；优先使用外部注入缓存）
+        schema_text = self.loader.get_schema_text(
+            self.table_name,
+            include_profile=self.enable_profile,
+            profile=self._table_profile,
+        )
+        table_info = self.loader.get_table_info(self.table_name)
+        col_names = [c["name"] for c in table_info.get("columns", [])]
+        table_columns = {self.table_name: col_names} if col_names else {}
 
         # 2. 调用 LLM 生成 SQL
         try:
@@ -133,8 +167,20 @@ class QueryEngine:
             self._log_query(result)
             return result
 
-        # 3. 安全校验
-        if not self.llm.validate_sql(sql):
+        # 3. 安全校验（OPT-02：sqlglot AST 拦截；关闭时回退正则校验）
+        guard_res: Optional[GuardResult] = None
+        if self.enable_sql_guard:
+            guard_res = check_read_query(sql)
+            if guard_res.is_security_violation:
+                result["error"] = (
+                    f"SQL 安全校验未通过（仅允许 SELECT 语句）\n"
+                    f"LLM 生成的 SQL:\n{sql}\n\n"
+                    f"校验详情: {'; '.join(guard_res.problems)}"
+                )
+                result["error_code"] = "SQL_REJECTED"
+                self._log_query(result)
+                return result
+        elif not self.llm.validate_sql(sql):
             result["error"] = (
                 f"SQL 安全校验未通过（仅允许 SELECT 语句）\n"
                 f"LLM 生成的 SQL:\n{sql}\n\n"
@@ -146,22 +192,94 @@ class QueryEngine:
 
         result["valid"] = True
 
-        # 4. 执行查询（带自动重试：失败时把错误回传 LLM 修正）
-        # 累积失败历史：每次失败的 SQL 与错误都传给修正 prompt，避免原样重放
-        # P1-09：执行窗口表白名单——只允许 SELECT 当前表与 sqlite_master，
-        # LLM 引用其他表/对象时执行层返回明确错误（可据此触发修正）
+        # 4. 执行查询（带执行前表/列幻觉检查 + 自动重试 + 空结果探针）
         df = None
         failure_history: list = []
+        empty_probed = False
+
+        def _attempt_fix(current_sql: str, reason: str, attempt_idx: int) -> tuple[Optional[str], Optional[GuardResult], Optional[dict]]:
+            """触发一次 LLM 修正并执行只读安全检查；返回 (new_sql, new_guard, error_result)。"""
+            failure_history.append({"sql": current_sql, "error": reason})
+            if attempt_idx >= max_retries:
+                result["error"] = f"SQL 执行失败（已重试 {max_retries} 次）: {reason}（SQL: {current_sql}）"
+                result["error_code"] = "EXECUTION_FAILED"
+                self._log_query(result)
+                return None, None, result
+
+            logger.warning(
+                "[重试 %s/%s] SQL 执行失败，正在自动修正... 错误: %s",
+                attempt_idx + 1,
+                max_retries,
+                reason,
+            )
+            try:
+                next_sql = self.llm.fix_sql(
+                    question,
+                    schema_text,
+                    current_sql,
+                    reason,
+                    history=failure_history[:-1],
+                )
+            except Exception as fix_err:
+                result["error"] = f"SQL 自动修正失败: {fix_err}"
+                result["error_code"] = "SQL_GENERATION_FAILED"
+                self._log_query(result)
+                return None, None, result
+
+            result["sql"] = next_sql
+            result["retries"] = attempt_idx + 1
+
+            next_guard: Optional[GuardResult] = None
+            if self.enable_sql_guard:
+                next_guard = check_read_query(next_sql)
+                if next_guard.is_security_violation:
+                    result["error"] = "修正后的 SQL 安全校验未通过"
+                    result["error_code"] = "SQL_REJECTED"
+                    self._log_query(result)
+                    return None, None, result
+            elif not self.llm.validate_sql(next_sql):
+                result["error"] = "修正后的 SQL 安全校验未通过"
+                result["error_code"] = "SQL_REJECTED"
+                self._log_query(result)
+                return None, None, result
+
+            return next_sql, next_guard, None
+
         for attempt in range(max_retries + 1):
+            # 4a. OPT-02：执行前 AST 解析 + 表/列拼写幻觉检查
+            if self.enable_sql_guard:
+                if guard_res is None:
+                    guard_res = check_read_query(sql)
+                if not guard_res.valid:
+                    next_sql, next_guard, err_res = _attempt_fix(
+                        sql, "; ".join(guard_res.problems), attempt
+                    )
+                    if err_res is not None:
+                        return err_res
+                    sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
+                    continue
+
+                if guard_res.statement is not None:
+                    schema_problems = check_schema_names(
+                        guard_res.statement,
+                        table_columns,
+                        allowed_tables=(self.table_name,),
+                    )
+                    if schema_problems:
+                        next_sql, next_guard, err_res = _attempt_fix(
+                            sql, "; ".join(schema_problems), attempt
+                        )
+                        if err_res is not None:
+                            return err_res
+                        sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
+                        continue
+
+            # 4b. 执行 SQLite 查询
             start_time = time.time()
             try:
                 df = self.loader.execute_query(sql, allowed_tables=(self.table_name,))
                 result["execution_time"] = round(time.time() - start_time, 3)
-                break  # 执行成功，跳出重试循环
             except TimeoutError as e:
-                # P1-04 收尾：执行超时（data_loader query_timeout 经 progress handler 中断）
-                # 不可由 LLM 修正恢复，且每轮已耗满 query_timeout 预算——不再重试，
-                # 立即返回结构化错误码，由 API 层映射为契约 §4.2 的 QUERY_TIMEOUT(504)
                 result["execution_time"] = round(time.time() - start_time, 3)
                 result["error"] = str(e)
                 result["error_code"] = "EXECUTION_TIMEOUT"
@@ -169,39 +287,43 @@ class QueryEngine:
                 return result
             except Exception as e:
                 result["execution_time"] = round(time.time() - start_time, 3)
-                failure_history.append({"sql": sql, "error": str(e)})
-                if attempt < max_retries:
-                    logger.warning(
-                        "[重试 %s/%s] SQL 执行失败，正在自动修正... 错误: %s",
-                        attempt + 1,
-                        max_retries,
-                        e,
-                    )
-                    try:
-                        sql = self.llm.fix_sql(
-                            question,
-                            schema_text,
-                            sql,
-                            str(e),
-                            history=failure_history[:-1],
-                        )
-                        result["sql"] = sql
-                        result["retries"] = attempt + 1
-                        if not self.llm.validate_sql(sql):
-                            result["error"] = "修正后的 SQL 安全校验未通过"
-                            result["error_code"] = "SQL_REJECTED"
-                            self._log_query(result)
-                            return result
-                    except Exception as fix_err:
-                        result["error"] = f"SQL 自动修正失败: {fix_err}"
-                        result["error_code"] = "SQL_GENERATION_FAILED"
-                        self._log_query(result)
-                        return result
-                else:
-                    result["error"] = f"SQL 执行失败（已重试 {max_retries} 次）: {e}"
-                    result["error_code"] = "EXECUTION_FAILED"
-                    self._log_query(result)
-                    return result
+                next_sql, next_guard, err_res = _attempt_fix(sql, str(e), attempt)
+                if err_res is not None:
+                    return err_res
+                sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
+                continue
+
+            # 4c. OPT-03：空结果过滤条件自动探针（在 DataCleaner 之前判定，最多触发 1 次）
+            if (
+                self.enable_empty_probe
+                and not empty_probed
+                and attempt < max_retries
+                and df is not None
+            ):
+                probe_stmt = guard_res.statement if guard_res is not None else None
+                if probe_stmt is None:
+                    probe_guard = check_read_query(sql)
+                    probe_stmt = probe_guard.statement
+                if should_probe_empty_result(probe_stmt, df):
+                    predicates = extract_filter_predicates(probe_stmt)  # type: ignore[arg-type]
+                    findings = probe_filters(self.loader, self.table_name, predicates)
+                    feedback = format_probe_feedback(findings)
+                    if feedback:
+                        empty_probed = True
+                        result["probed"] = True
+                        next_sql, next_guard, err_res = _attempt_fix(sql, feedback, attempt)
+                        if err_res is not None:
+                            return err_res
+                        assert next_sql is not None
+                        if normalize_sql_for_compare(next_sql) == normalize_sql_for_compare(sql):
+                            # 模型在看到真实枚举后仍给出等价 SQL，尊重空结果并恢复原记录状态
+                            result["sql"] = sql
+                            result["retries"] = attempt
+                            break
+                        sql, guard_res = next_sql, next_guard
+                        continue
+
+            break  # 执行成功且未触发探针，跳出重试循环
 
         # 5. 可选：清洗结果
         if clean_result and df is not None and len(df) > 0:
@@ -271,8 +393,9 @@ class QueryEngine:
         else:
             raise ValueError("仅支持 CSV 和 Excel 文件")
 
-        # 数据已更换（同表覆盖或切表），旧缓存全部作废，防止命中过期结果
+        # 数据已更换（同表覆盖或切表），旧缓存与画像缓存全部作废，防止命中过期结果
         self.clear_cache()
+        self._table_profile = None
 
         logger.info("数据加载成功: %s", filepath)
         logger.info("表名: %s", info["table_name"])

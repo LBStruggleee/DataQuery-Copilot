@@ -318,3 +318,74 @@ def test_execute_query_authorizer_removed_after_window(temp_db_path):
         assert loader.execute_query("SELECT COUNT(*) AS c FROM t2").iloc[0]["c"] == 2
     finally:
         loader.close()
+
+
+# ── OPT-01: 前导零保护 + 轻量表画像 Profiling ─────────────
+
+def test_optimize_dtypes_preserves_leading_zero_codes():
+    """OPT-01: 带前导零的编号字符串不被转为数值而丢失前导零；'0'/'0.5' 仍正常转换。"""
+    from src.data_loader import optimize_dataframe_dtypes
+
+    df = pd.DataFrame({
+        "zip_code": ["00123", "01000", "20000"],
+        "zero_num": ["0", "0.5", "10"],
+    })
+    out = optimize_dataframe_dtypes(df)
+    assert out["zip_code"].tolist() == ["00123", "01000", "20000"]
+    assert not pd.api.types.is_numeric_dtype(out["zip_code"])
+    assert pd.api.types.is_numeric_dtype(out["zero_num"])
+
+
+def test_profile_table_and_schema_text(temp_db_path):
+    """OPT-01: profile_table 采集低基数枚举、范围、日期样例、全空列、唯一列及截断。"""
+    loader = DataLoader(temp_db_path)
+    try:
+        rows = 25
+        long_val = "A" * 50
+        df = pd.DataFrame({
+            "id": list(range(1, rows + 1)),
+            "cat": ["电子产品" if i % 2 == 0 else long_val for i in range(rows)],
+            "amount": [float(i * 10) for i in range(1, rows + 1)],
+            "dt": [f"2026-01-{(i % 28) + 1:02d}" for i in range(rows)],
+            "empty_col": [None] * rows,
+        })
+        df.to_sql("orders", loader.conn, if_exists="replace", index=False)
+
+        prof = loader.profile_table("orders")
+        assert prof["row_count"] == rows
+        by_col = {c["name"]: c for c in prof["columns"]}
+
+        assert by_col["id"]["is_unique"] is True
+        assert by_col["empty_col"]["is_all_null"] is True
+        assert by_col["amount"]["min_value"] == 10.0
+        assert by_col["amount"]["max_value"] == 250.0
+        assert by_col["dt"]["date_sample"] is not None
+        assert "电子产品" in by_col["cat"]["sample_values"]
+        # 长枚举值截断至 40 + "..."
+        assert any(v.endswith("...") and len(v) == 43 for v in by_col["cat"]["sample_values"])
+
+        rich_schema = loader.get_schema_text("orders", include_profile=True)
+        assert "总行数: 25" in rich_schema
+        assert "[ALL_NULL]" in rich_schema
+        assert "[unique]" in rich_schema
+        assert "[values:" in rich_schema
+
+        plain_schema = loader.get_schema_text("orders", include_profile=False)
+        assert "总行数" not in plain_schema
+        assert "[ALL_NULL]" not in plain_schema
+    finally:
+        loader.close()
+
+
+def test_get_schema_text_wide_table_tightens_samples(temp_db_path):
+    """OPT-01: 超过 40 列的宽表自动收紧每列枚举展示个数至 4 个。"""
+    loader = DataLoader(temp_db_path)
+    try:
+        data = {f"c{i}": [f"v{j % 6}" for j in range(10)] for i in range(42)}
+        pd.DataFrame(data).to_sql("wide_t", loader.conn, if_exists="replace", index=False)
+        text = loader.get_schema_text("wide_t", include_profile=True)
+        first_col_line = [ln for ln in text.splitlines() if "c0 (" in ln][0]
+        # 4 个枚举值只包含 3 个逗号分隔（含前后引号共 8 个双引号）
+        assert first_col_line.count('"') == 8
+    finally:
+        loader.close()

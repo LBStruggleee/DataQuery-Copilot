@@ -314,3 +314,68 @@ def test_upload_list_and_scoped_query(tmp_path, monkeypatch, api_test_client):
         missing = client2.post("/api/v1/query", json={"question": "有效问题", "dataset": "nope"})
         assert missing.status_code == 404
         assert missing.json()["code"] == "TABLE_NOT_FOUND"
+
+
+# ── OPT-01: Web 上传统一类型推断与 profile_json 持久化 ──────────────
+
+def test_register_upload_optimizes_dtypes_and_persists_profile(tmp_path):
+    """OPT-01: 上传文件经过 optimize_dataframe_dtypes（日期转 TIMESTAMP、文本数值转 REAL），且 profile_json 持久化。"""
+    import sqlite3
+    from openpyxl import Workbook
+    from api.datasets import get_dataset_profile, register_upload
+
+    buf = io.BytesIO()
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["order_date", "code", "category", "amount"])
+    ws.append(["2026-01-01", "A001", "电子产品", "100.5"])
+    ws.append(["2026-01-02", "A002", "家居", "200"])
+    wb.save(buf)
+
+    db = str(tmp_path / "opt01.db")
+    info = register_upload(db, "sales.xlsx", buf.getvalue())
+
+    conn = sqlite3.connect(db)
+    try:
+        pragma = {r[1]: r[2] for r in conn.execute(f'PRAGMA table_info("{info["table_name"]}")').fetchall()}
+    finally:
+        conn.close()
+    assert pragma["code"] == "TEXT"
+    assert pragma["amount"] == "REAL"
+    assert pragma["order_date"] == "TIMESTAMP"
+
+    profile = get_dataset_profile(db, info["table_name"])
+    assert profile is not None
+    assert profile["row_count"] == 2
+    by_col = {c["name"]: c for c in profile["columns"]}
+    assert "电子产品" in by_col["category"]["sample_values"]
+
+
+def test_init_dataset_tables_migrates_legacy_db_and_missing_db_safe(tmp_path):
+    """OPT-01: 历史无 profile_json 列平滑迁移；缺失库调用 get_dataset_profile 返回 None 且不创建文件。"""
+    import sqlite3
+    from api.datasets import get_dataset_profile, init_dataset_tables
+
+    missing_db = tmp_path / "does_not_exist.db"
+    assert get_dataset_profile(str(missing_db), "orders") is None
+    assert not missing_db.exists()
+
+    legacy_db = str(tmp_path / "legacy.db")
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            "CREATE TABLE datasets (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+            "table_name TEXT NOT NULL, rows INTEGER NOT NULL, created_at TEXT NOT NULL)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    init_dataset_tables(legacy_db)
+    conn = sqlite3.connect(legacy_db)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(datasets)").fetchall()}
+    finally:
+        conn.close()
+    assert "profile_json" in cols
+    assert get_dataset_profile(legacy_db, "ds_none") is None

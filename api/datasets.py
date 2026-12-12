@@ -4,14 +4,19 @@
 """
 
 import io
+import json
 import logging
 import os
 import re
 import secrets
 import sqlite3
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
+
+from src.data_loader import DataLoader, optimize_dataframe_dtypes
 
 from .errors import APIError, ErrorCode
 
@@ -32,8 +37,12 @@ def init_dataset_tables(db_path: str) -> None:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS datasets "
             "(id TEXT PRIMARY KEY, name TEXT NOT NULL, table_name TEXT NOT NULL, "
-            "rows INTEGER NOT NULL, created_at TEXT NOT NULL)"
+            "rows INTEGER NOT NULL, created_at TEXT NOT NULL, profile_json TEXT)"
         )
+        # 幂等迁移：历史库若缺少 profile_json 列则补齐
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(datasets)").fetchall()}
+        if "profile_json" not in cols:
+            conn.execute("ALTER TABLE datasets ADD COLUMN profile_json TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -121,25 +130,63 @@ def register_upload(db_path: str, filename: str, content: bytes) -> dict:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name):
         raise APIError(ErrorCode.INVALID_QUESTION, 422, "无法生成合法表名")
 
+    # 统一复用核心库类型推断（日期/数值转换 + 前导零编码保护）
+    df = optimize_dataframe_dtypes(df)
+
     conn = sqlite3.connect(db_path)
     try:
         df.to_sql(table_name, conn, if_exists="replace", index=False)
     finally:
         conn.close()
 
+    profile_json: str | None = None
+    try:
+        with DataLoader(db_path) as loader:
+            profile = loader.profile_table(table_name)
+        profile_json = json.dumps(profile, ensure_ascii=False)
+    except Exception:
+        logger.warning("生成数据集画像失败（不影响上传）: %s", table_name, exc_info=True)
+
     dataset_id = secrets.token_hex(4)
     created_at = datetime.now().isoformat(timespec="seconds")
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(
-            "INSERT INTO datasets (id, name, table_name, rows, created_at) VALUES (?, ?, ?, ?, ?)",
-            (dataset_id, os.path.basename(filename), table_name, len(df), created_at),
+            "INSERT INTO datasets (id, name, table_name, rows, created_at, profile_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (dataset_id, os.path.basename(filename), table_name, len(df), created_at, profile_json),
         )
         conn.commit()
     finally:
         conn.close()
     return {"id": dataset_id, "name": os.path.basename(filename),
             "table_name": table_name, "rows": len(df), "created_at": created_at}
+
+
+def get_dataset_profile(db_path: str, table_name: str) -> dict[str, Any] | None:
+    """读取已持久化的表画像缓存；库文件缺失或无缓存时安全返回 None。"""
+    if not Path(db_path).is_file():
+        return None
+    conn = sqlite3.connect(db_path)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(datasets)").fetchall()}
+        if "profile_json" not in cols:
+            return None
+        row = conn.execute(
+            "SELECT profile_json FROM datasets WHERE table_name = ? ORDER BY created_at DESC LIMIT 1",
+            (table_name,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row or not row[0]:
+        return None
+    try:
+        parsed = json.loads(row[0])
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, TypeError):
+        return None
 
 
 def remove_dataset(db_path: str, dataset_id: str, table_name: str) -> None:

@@ -9,12 +9,15 @@ LLM 客户端 - LLM Client
 - 也可替换为任何兼容 OpenAI 接口的模型
 """
 
+import logging
 import os
 import re
-import logging
 from typing import Optional
-from openai import OpenAI
+
 from dotenv import load_dotenv
+from openai import OpenAI
+
+from .sql_guard import check_read_query, validate_sql_regex
 
 load_dotenv()
 
@@ -190,41 +193,14 @@ ORDER BY total_sales DESC
         """
         SQL 安全校验 — 防止非查询语句执行
 
+        默认使用 sqlglot AST 只读校验（OPT-02），设置 DQC_SQLGLOT_GUARD_ENABLED=0 可回退正则校验。
+
         Returns:
-            True 如果是安全的 SELECT 语句
+            True 如果是安全的单条 SELECT / WITH 查询语句
         """
-        sql_upper = sql.upper().strip()
-
-        # 移除字符串字面量和注释，避免误判
-        sql_clean = re.sub(r"'[^']*'", "''", sql_upper)  # 移除单引号字符串
-        # P2-32: 双引号内容同样剥离——SQLite 双引号既可作标识符（"col"）也可回退为
-        # 字符串字面量（DQS），不剥离会把 SELECT "delete" FROM t 误判为 DELETE
-        sql_clean = re.sub(r'"[^"]*"', '""', sql_clean)
-        sql_clean = re.sub(r"--[^\n]*", "", sql_clean)    # 移除单行注释
-        sql_clean = re.sub(r"/\*.*?\*/", "", sql_clean, flags=re.DOTALL)  # 移除多行注释
-
-        # 显式拒绝多语句：分号后还有非空白内容即为多语句
-        # （此前依赖 sqlite3 单语句限制打回，白白消耗一轮 LLM 修正调用）
-        statements = [s for s in sql_clean.split(";") if s.strip()]
-        if len(statements) > 1:
-            return False
-
-        # 禁止的关键词（用词边界匹配，避免 "created_at" 误命中 "CREATE"）
-        forbidden = [
-            r"\bINSERT\b", r"\bUPDATE\b", r"\bDELETE\b", r"\bDROP\b",
-            r"\bALTER\b", r"\bCREATE\b", r"\bTRUNCATE\b", r"\bATTACH\b", r"\bDETACH\b",
-        ]
-
-        for pattern in forbidden:
-            if re.search(pattern, sql_clean):
-                return False
-
-        # 必须以 SELECT 开头（允许前面有注释或 WITH，注释已在上方被移除）
-        sql_clean = sql_clean.strip()
-        if not (sql_clean.startswith("SELECT") or sql_clean.startswith("WITH")):
-            return False
-
-        return True
+        if os.getenv("DQC_SQLGLOT_GUARD_ENABLED", "1") != "0":
+            return check_read_query(sql).valid
+        return validate_sql_regex(sql)
 
     def fix_sql(
         self,

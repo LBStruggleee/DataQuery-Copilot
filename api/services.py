@@ -14,6 +14,7 @@ from src.data_loader import DataLoader
 from src.query_engine import QueryEngine
 from src.visualizer import Visualizer
 
+from .datasets import get_dataset_profile
 from .errors import APIError, ErrorCode
 
 V1_MAX_ROWS = 100
@@ -64,11 +65,13 @@ class DataQueryService:
                    table_name: str | None = None) -> dict:
         """v1 分页查询：失败抛 APIError，超限截断。"""
         table = table_name or self.table_name
+        cached_profile = get_dataset_profile(self.db_path, table)
         with QueryEngine(
             db_path=self.db_path,
             table_name=table,
             enable_cache=False,
             enable_log=False,  # P2-34：API 路径不把用户问题/生成的 SQL 明文写入 logs/query_log.jsonl
+            table_profile=cached_profile,
         ) as engine:
             result = engine.ask(question, clean_result=clean_result, max_retries=max_retries)
 
