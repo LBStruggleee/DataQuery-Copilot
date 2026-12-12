@@ -9,6 +9,7 @@ __pycache__/
 data/*.db
 output/*.png
 output/*.txt
+eval/reports/
 logs/
 .venv/
 venv/

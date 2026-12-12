@@ -17,6 +17,8 @@ class ErrorCode(str, Enum):
     RATE_LIMITED = "RATE_LIMITED"
     # P2-19：上传校验失败专用码（原先复用 INVALID_QUESTION，超出其「问题为空/超长/非法」的契约语义）
     UPLOAD_REJECTED = "UPLOAD_REJECTED"
+    # OPT-04：问题所需核心实体/指标在表结构及 Glossary 中完全缺失
+    UNANSWERABLE_QUESTION = "UNANSWERABLE_QUESTION"
 
 
 class APIError(Exception):

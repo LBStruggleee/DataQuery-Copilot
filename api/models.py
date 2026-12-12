@@ -84,3 +84,22 @@ class QueryDataV1(BaseModel):
     valid: bool
     retries: int
     from_cache: bool
+
+
+class GlossaryItemInput(BaseModel):
+    term: str
+    definition: str
+    sql_expr: str = ""
+
+
+class GlossaryUpdateRequest(BaseModel):
+    items: list[GlossaryItemInput] = Field(default_factory=list)
+
+
+class GlossaryItem(BaseModel):
+    id: str
+    dataset_id: str
+    term: str
+    definition: str
+    sql_expr: str
+    updated_at: str

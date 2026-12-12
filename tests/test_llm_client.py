@@ -281,3 +281,50 @@ class TestLogging:
         assert sql == "SELECT fixed"
         assert any("fixed" in r.message for r in caplog.records)
         assert capsys.readouterr().out == ""
+
+
+class TestEnvAndPromptV2:
+    """§0.4 #3 + OPT-04: 通用环境变量、去硬编码 Prompt、Glossary 注入与拒答提取。"""
+
+    def test_generic_llm_env_vars_precedence_and_fallback(self, monkeypatch):
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        monkeypatch.delenv("LLM_BASE_URL", raising=False)
+
+        monkeypatch.setenv("LLM_API_KEY", "generic_key")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "legacy_key")
+        monkeypatch.setenv("LLM_BASE_URL", "https://custom.example.com/v1")
+        c1 = LLMClient()
+        assert c1.api_key == "generic_key"
+        assert c1.base_url == "https://custom.example.com/v1"
+
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.delenv("LLM_BASE_URL", raising=False)
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "legacy_key")
+        c2 = LLMClient()
+        assert c2.api_key == "legacy_key"
+        assert c2.base_url == "https://api.deepseek.com/v1"
+
+    def test_system_prompt_has_no_hardcoded_orders_example_and_injects_glossary(self, client):
+        prompt_no_glossary = client._build_system_prompt("表: attendance (emp_id TEXT)")
+        assert "FROM orders" not in prompt_no_glossary
+        assert "SUM(amount)" not in prompt_no_glossary
+        assert "业务口径与术语定义 (GLOSSARY)" not in prompt_no_glossary
+        assert "-- UNANSWERABLE:" in prompt_no_glossary
+
+        prompt_with_glossary = client._build_system_prompt(
+            "表: attendance (emp_id TEXT)",
+            glossary_text="- 迟到率: 当月迟到次数/总考勤天数",
+        )
+        assert "业务口径与术语定义 (GLOSSARY)" in prompt_with_glossary
+        assert "迟到率" in prompt_with_glossary
+
+    def test_extract_sql_supports_unanswerable_and_with_cte(self, client):
+        raw_unans = "```sql\n-- UNANSWERABLE: 表中缺少广告ROI字段\n```"
+        assert client._extract_sql(raw_unans) == "-- UNANSWERABLE: 表中缺少广告ROI字段"
+
+        raw_plain_unans = "抱歉，无法计算。\n-- UNANSWERABLE: 缺少供应商成本字段"
+        assert client._extract_sql(raw_plain_unans) == "-- UNANSWERABLE: 缺少供应商成本字段"
+
+        raw_cte = "WITH t AS (SELECT 1 AS a)\nSELECT * FROM t;"
+        assert client._extract_sql(raw_cte) == "WITH t AS (SELECT 1 AS a)\nSELECT * FROM t"

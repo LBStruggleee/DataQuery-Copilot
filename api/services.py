@@ -14,7 +14,7 @@ from src.data_loader import DataLoader
 from src.query_engine import QueryEngine
 from src.visualizer import Visualizer
 
-from .datasets import get_dataset_profile
+from .datasets import get_dataset_profile, get_glossary_text_for_table
 from .errors import APIError, ErrorCode
 
 V1_MAX_ROWS = 100
@@ -29,7 +29,7 @@ class DataQueryService:
 
     def health(self) -> dict:
         database_ready = self._database_ready()
-        api_key = os.getenv("DEEPSEEK_API_KEY", "")
+        api_key = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
         llm_configured = bool(api_key and api_key != "your_api_key_here")
         return {
             "status": "ok" if database_ready and llm_configured else "degraded",
@@ -66,13 +66,17 @@ class DataQueryService:
         """v1 分页查询：失败抛 APIError，超限截断。"""
         table = table_name or self.table_name
         cached_profile = get_dataset_profile(self.db_path, table)
-        with QueryEngine(
-            db_path=self.db_path,
-            table_name=table,
-            enable_cache=False,
-            enable_log=False,  # P2-34：API 路径不把用户问题/生成的 SQL 明文写入 logs/query_log.jsonl
-            table_profile=cached_profile,
-        ) as engine:
+        glossary_text = get_glossary_text_for_table(self.db_path, table)
+        engine_kwargs: dict[str, Any] = {
+            "db_path": self.db_path,
+            "table_name": table,
+            "enable_cache": False,
+            "enable_log": False,  # P2-34：API 路径不把用户问题/生成的 SQL 明文写入 logs/query_log.jsonl
+            "table_profile": cached_profile,
+        }
+        if glossary_text:
+            engine_kwargs["glossary_text"] = glossary_text
+        with QueryEngine(**engine_kwargs) as engine:
             result = engine.ask(question, clean_result=clean_result, max_retries=max_retries)
 
         if result["error"]:
@@ -108,6 +112,7 @@ class DataQueryService:
     # P2-26：src 层 engine result.error_code → API 契约错误码的结构化映射表
     _ENGINE_ERROR_CODES: dict[str, tuple[ErrorCode, int]] = {
         "SQL_REJECTED": (ErrorCode.SQL_REJECTED, 422),
+        "UNANSWERABLE_QUESTION": (ErrorCode.UNANSWERABLE_QUESTION, 422),
         "SQL_GENERATION_FAILED": (ErrorCode.SERVICE_UNAVAILABLE, 503),
         # P1-04 收尾：执行超时落地契约 §4.2 的 QUERY_TIMEOUT | 504（此前漂移为 500/QUERY_FAILED）
         "EXECUTION_TIMEOUT": (ErrorCode.QUERY_TIMEOUT, 504),

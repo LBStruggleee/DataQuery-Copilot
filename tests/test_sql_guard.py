@@ -19,6 +19,7 @@ class TestCheckReadQuery:
         "SELECT 'DROP TABLE orders' AS txt FROM orders",
         'SELECT "delete" FROM orders',
         "SELECT created_at FROM orders;",
+        "SELECT * FROM orders;\n-- 说明：尾随注释不应被误判为多语句",
     ])
     def test_allows_safe_read_queries(self, sql):
         res = check_read_query(sql)

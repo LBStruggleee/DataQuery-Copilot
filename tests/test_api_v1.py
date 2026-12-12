@@ -128,6 +128,7 @@ def test_query_page_maps_engine_errors(monkeypatch, tmp_path, engine_error, code
         ("SQL_GENERATION_FAILED", "上游 401", "SERVICE_UNAVAILABLE"),
         # P1-04 收尾：执行超时落地契约 QUERY_TIMEOUT(504)
         ("EXECUTION_TIMEOUT", "SQL 执行超过 10.0s，已被中断", "QUERY_TIMEOUT"),
+        ("UNANSWERABLE_QUESTION", "当前数据表无法回答该问题: 缺少成本字段", "UNANSWERABLE_QUESTION"),
         ("EXECUTION_FAILED", "no such table: archive", "TABLE_NOT_FOUND"),
         ("EXECUTION_FAILED", "no such column: x", "QUERY_FAILED"),
         ("UNKNOWN_FUTURE_CODE", "whatever", "QUERY_FAILED"),
@@ -151,7 +152,11 @@ def test_engine_error_codes_are_wired_from_src():
     from api.services import DataQueryService
 
     assert set(DataQueryService._ENGINE_ERROR_CODES) == {
-        "SQL_REJECTED", "SQL_GENERATION_FAILED", "EXECUTION_TIMEOUT", "EXECUTION_FAILED",
+        "SQL_REJECTED",
+        "UNANSWERABLE_QUESTION",
+        "SQL_GENERATION_FAILED",
+        "EXECUTION_TIMEOUT",
+        "EXECUTION_FAILED",
     }
 
 

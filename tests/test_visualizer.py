@@ -75,6 +75,70 @@ def test_detect_multi_col_bar(viz):
     assert viz._detect_chart_type(df) == "bar"
 
 
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["2025-07", "2025-08", "2025-09"],
+        ["2026-06-01", "2026-06-02", "2026-06-03"],
+        ["2026-06-01 10:00", "2026-06-02 10:00"],
+        ["2026-06-01T10:00:00", "2026-06-02T10:00:00"],
+        ["2025/Q1", "2025/Q2", "2025/Q3"],
+        ["2026-W01", "2026-W02", "2026-W03"],
+    ],
+)
+def test_detect_line_chart_for_temporal_strings(viz, labels):
+    """OPT-05: SQLite 日期字符串序列 + 数值列识别为折线图"""
+    df = pd.DataFrame({"period": labels, "sales": [float(i + 1) * 100 for i in range(len(labels))]})
+    assert Visualizer.detect_chart_type(df) == "line"
+
+
+def test_detect_line_chart_multi_numeric_series(viz):
+    """OPT-05: 多列（时间字符串 + 多数值指标）识别为折线图"""
+    df = pd.DataFrame({
+        "month": ["2026-01", "2026-02", "2026-03"],
+        "orders": [10, 20, 15],
+        "amount": [1000.0, 2000.0, 1500.0],
+    })
+    assert Visualizer.detect_chart_type(df) == "line"
+
+
+def test_detect_single_date_point_not_line(viz):
+    """OPT-05: 仅单一日期值时不做折线图"""
+    df = pd.DataFrame({"month": ["2026-01", "2026-01"], "sales": [100, 200]})
+    assert Visualizer.detect_chart_type(df) == "bar"
+
+
+def test_detect_multi_col_text_only_returns_table(viz):
+    """OPT-05: 多列全文本无数值列不得误判为柱状图"""
+    df = pd.DataFrame({
+        "order_id": ["O1", "O2", "O3"],
+        "customer": ["张三", "李四", "王五"],
+        "city": ["上海", "北京", "深圳"],
+    })
+    assert Visualizer.detect_chart_type(df) == "table"
+
+
+def test_detect_multi_col_bar_too_many_rows_returns_table(viz):
+    """OPT-05: 多列分组超过 30 行退回 table"""
+    df = pd.DataFrame({
+        "cat": [f"C{i}" for i in range(35)],
+        "sales": list(range(35)),
+        "qty": list(range(35)),
+    })
+    assert Visualizer.detect_chart_type(df) == "table"
+
+
+def test_line_chart_sparse_ticks_over_12_points(viz):
+    """OPT-05: 超过 12 个时间点时 X 轴刻度抽稀防重叠且正常出图"""
+    df = pd.DataFrame({
+        "day": [f"2026-06-{i:02d}" for i in range(1, 26)],
+        "sales": [float(i * 100) for i in range(1, 26)],
+    })
+    path = viz.line_chart(df, "25日销售趋势", save=True)
+    assert path is not None
+    assert os.path.exists(path)
+
+
 # ── 图表生成 ────────────────────────────────────────────
 
 def test_bar_chart_generation(viz):

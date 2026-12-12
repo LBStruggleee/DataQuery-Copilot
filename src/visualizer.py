@@ -6,6 +6,7 @@
 """
 
 import os
+import re
 import logging
 from pathlib import Path
 from typing import Optional
@@ -19,6 +20,14 @@ logger = logging.getLogger(__name__)
 # 中文显示支持
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "Arial Unicode MS", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
+
+_TEMPORAL_STR_PATTERNS = (
+    re.compile(r"^\d{4}-\d{2}$"),
+    re.compile(r"^\d{4}-\d{2}-\d{2}$"),
+    re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$"),
+    re.compile(r"^\d{4}/Q[1-4]$"),
+    re.compile(r"^\d{4}-W\d{2}$"),
+)
 
 
 class Visualizer:
@@ -70,16 +79,36 @@ class Visualizer:
         return self.detect_chart_type(df)
 
     @classmethod
+    def _is_temporal_series(cls, series: pd.Series) -> bool:
+        """识别 datetime64 列或标准时间字符串序列（OPT-05 修复 SQLite 日期趋势被判柱状图问题）。"""
+        if pd.api.types.is_datetime64_any_dtype(series):
+            return True
+        if cls._is_numeric(series):
+            return False
+
+        non_null = series.dropna().astype(str).str.strip()
+        if non_null.nunique() < 2:
+            return False
+
+        samples = non_null.iloc[:100]
+        return bool(
+            len(samples) > 0
+            and all(any(pat.match(val) for pat in _TEMPORAL_STR_PATTERNS) for val in samples)
+        )
+
+    @classmethod
     def detect_chart_type(cls, df: pd.DataFrame) -> str:
         """根据列数和数据类型推断图表类型，供非绘图调用方复用。"""
+        if df is None or len(df.columns) == 0:
+            return "table"
+
         num_cols = len(df.columns)
 
         if num_cols == 2:
             col1, col2 = df.columns[0], df.columns[1]
-            dtypes = df.dtypes
 
-            # 日期 + 数值 -> 折线图
-            if pd.api.types.is_datetime64_any_dtype(df[col1]) and cls._is_numeric(df[col2]):
+            # 日期/时间序列 + 数值 -> 折线图
+            if cls._is_temporal_series(df[col1]) and cls._is_numeric(df[col2]):
                 return "line"
 
             # 分类 + 数值 -> 柱状图
@@ -96,9 +125,14 @@ class Visualizer:
             if not cls._is_numeric(df[col]) and len(df) <= 10:
                 return "pie"
 
-        # 多列数值，第一列是分类 -> 分组柱状图
-        if num_cols > 2 and not cls._is_numeric(df.iloc[:, 0]):
-            return "bar"
+        # 多列：首列为时间且存在数值列 -> 多系列折线图；首列非数值且存在数值列（<=30行）-> 分组柱状图
+        if num_cols > 2:
+            col1 = df.columns[0]
+            has_numeric = any(cls._is_numeric(df.iloc[:, idx]) for idx in range(1, num_cols))
+            if has_numeric and cls._is_temporal_series(df[col1]):
+                return "line"
+            if has_numeric and not cls._is_numeric(df[col1]) and len(df) <= 30:
+                return "bar"
 
         return "table"
 
@@ -138,6 +172,15 @@ class Visualizer:
 
         for y_col in y_cols:
             ax.plot(df[x_col], df[y_col], marker="o", markersize=4, linewidth=2, label=y_col)
+
+        if len(df) > 12:
+            step = max(1, len(df) // 10)
+            indices = list(range(0, len(df), step))
+            if pd.api.types.is_datetime64_any_dtype(df[x_col]):
+                ax.set_xticks([df[x_col].iloc[i] for i in indices])
+            else:
+                ax.set_xticks(indices)
+                ax.set_xticklabels([str(df[x_col].iloc[i]) for i in indices])
 
         ax.set_title(title, fontsize=14, fontweight="medium", pad=15)
         ax.set_xlabel(x_col, fontsize=12)

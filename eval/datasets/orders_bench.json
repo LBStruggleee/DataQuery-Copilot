@@ -1,0 +1,418 @@
+[
+  {
+    "id": "q_basic_01",
+    "category": "basic_agg",
+    "question": "订单表一共有多少笔订单？",
+    "gold_sql": "SELECT COUNT(*) AS total_orders FROM orders",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_basic_02",
+    "category": "basic_agg",
+    "question": "所有订单的总销售额是多少？",
+    "gold_sql": "SELECT SUM(amount) AS total_amount FROM orders",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_basic_03",
+    "category": "basic_agg",
+    "question": "各商品品类的总销售额分别是多少，按总销售额从高到低排序？",
+    "gold_sql": "SELECT category, SUM(amount) AS total_sales FROM orders GROUP BY category ORDER BY total_sales DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": []
+  },
+  {
+    "id": "q_basic_04",
+    "category": "basic_agg",
+    "question": "各地区的订单数量各有多少，按订单数降序排列？",
+    "gold_sql": "SELECT region, COUNT(*) AS order_count FROM orders GROUP BY region ORDER BY order_count DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": []
+  },
+  {
+    "id": "q_basic_05",
+    "category": "basic_agg",
+    "question": "总消费金额最高的前5位用户是谁？列出用户ID和总消费金额。",
+    "gold_sql": "SELECT user_id, SUM(amount) AS total_spent FROM orders GROUP BY user_id ORDER BY total_spent DESC LIMIT 5",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": []
+  },
+  {
+    "id": "q_basic_06",
+    "category": "basic_agg",
+    "question": "各支付方式的平均客单价是多少？返回支付方式和平均订单金额，按平均金额降序。",
+    "gold_sql": "SELECT payment_method, AVG(amount) AS avg_amount FROM orders GROUP BY payment_method ORDER BY avg_amount DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": []
+  },
+  {
+    "id": "q_filter_01",
+    "category": "filtered_query",
+    "question": "统计2026年所有已发货订单的订单数量和总金额。",
+    "gold_sql": "SELECT COUNT(*) AS cnt, SUM(amount) AS total_amount FROM orders WHERE strftime('%Y', order_date) = '2026' AND order_status = '已发货'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_filter_02",
+    "category": "filtered_query",
+    "question": "购买数量大于等于3件且使用货到付款的商品中，总销量排名前3的商品名称和总件数是什么？",
+    "gold_sql": "SELECT product, SUM(quantity) AS total_qty FROM orders WHERE quantity >= 3 AND payment_method = '货到付款' GROUP BY product ORDER BY total_qty DESC LIMIT 3",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": []
+  },
+  {
+    "id": "q_filter_03",
+    "category": "filtered_query",
+    "question": "排除已取消和退款中订单后，各支付方式分别贡献了多少笔订单？按订单数降序。",
+    "gold_sql": "SELECT payment_method, COUNT(*) AS cnt FROM orders WHERE order_status NOT IN ('已取消', '退款中') GROUP BY payment_method ORDER BY cnt DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": []
+  },
+  {
+    "id": "q_filter_04",
+    "category": "filtered_query",
+    "question": "统计有多少名独立用户的累计订单数至少为3笔？",
+    "gold_sql": "SELECT COUNT(*) AS repeat_users FROM (SELECT user_id FROM orders GROUP BY user_id HAVING COUNT(*) >= 3)",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_filter_05",
+    "category": "filtered_query",
+    "question": "2025年下半年（2025-07-01至2025-12-31）华东和华南地区已完成订单的总销售额是多少？",
+    "gold_sql": "SELECT SUM(amount) AS total_amount FROM orders WHERE date(order_date) BETWEEN '2025-07-01' AND '2025-12-31' AND region IN ('华东', '华南') AND order_status = '已完成'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_filter_06",
+    "category": "filtered_query",
+    "question": "2024年海外地区有多少笔订单？",
+    "gold_sql": "SELECT COUNT(*) AS cnt FROM orders WHERE strftime('%Y', order_date) = '2024' AND region = '海外'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_trend_01",
+    "category": "temporal_trend",
+    "question": "按月统计全量订单的月度总销售额趋势，按月份升序排列（格式 YYYY-MM）。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, SUM(amount) AS total_sales FROM orders GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": []
+  },
+  {
+    "id": "q_trend_02",
+    "category": "temporal_trend",
+    "question": "统计2026年各月的订单数量变化趋势，按月份从早到晚排序（格式 YYYY-MM）。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, COUNT(*) AS order_count FROM orders WHERE strftime('%Y', order_date) = '2026' GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": []
+  },
+  {
+    "id": "q_trend_03",
+    "category": "temporal_trend",
+    "question": "2026年6月每天的订单销售额走势如何？返回日期（YYYY-MM-DD）和每日总销售额，按日期升序。",
+    "gold_sql": "SELECT date(order_date) AS day, SUM(amount) AS daily_sales FROM orders WHERE strftime('%Y-%m', order_date) = '2026-06' GROUP BY day ORDER BY day ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": []
+  },
+  {
+    "id": "q_trend_04",
+    "category": "temporal_trend",
+    "question": "按月统计已完成订单的数量和销售额，按月份升序（格式 YYYY-MM）。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, COUNT(*) AS cnt, SUM(amount) AS total_amount FROM orders WHERE order_status = '已完成' GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": []
+  },
+  {
+    "id": "q_trend_05",
+    "category": "temporal_trend",
+    "question": "2025年下半年每个月的总销量（件数）趋势是什么？返回月份（YYYY-MM）和总件数，按月份升序。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, SUM(quantity) AS total_qty FROM orders WHERE date(order_date) BETWEEN '2025-07-01' AND '2025-12-31' GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": []
+  },
+  {
+    "id": "q_trend_06",
+    "category": "temporal_trend",
+    "question": "2026年第一季度（2026-01-01至2026-03-31）每月的平均客单价变化趋势，返回月份（YYYY-MM）和平均金额，按月份升序。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, AVG(amount) AS avg_amount FROM orders WHERE date(order_date) BETWEEN '2026-01-01' AND '2026-03-31' GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": []
+  },
+  {
+    "id": "q_enum_01",
+    "category": "enum_mismatch",
+    "question": "食品品类一共卖出多少件商品，总金额是多少？",
+    "gold_sql": "SELECT SUM(quantity) AS total_qty, SUM(amount) AS total_amount FROM orders WHERE category = '食品饮料'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_enum_02",
+    "category": "enum_mismatch",
+    "question": "图书品类的平均订单金额是多少？",
+    "gold_sql": "SELECT AVG(amount) AS avg_amount FROM orders WHERE category = '图书文具'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_enum_03",
+    "category": "enum_mismatch",
+    "question": "使用微信付款且订单金额大于500的订单有多少笔？",
+    "gold_sql": "SELECT COUNT(*) AS cnt FROM orders WHERE payment_method = '微信支付' AND amount > 500",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_enum_04",
+    "category": "enum_mismatch",
+    "question": "东北大区金额超过1000元的数码电子类订单一共有多少笔？",
+    "gold_sql": "SELECT COUNT(*) AS cnt FROM orders WHERE region = '东北' AND amount > 1000 AND category = '电子产品'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_enum_05",
+    "category": "enum_mismatch",
+    "question": "平板电脑这个商品总共卖出了多少件，销售总额是多少？",
+    "gold_sql": "SELECT SUM(quantity) AS total_qty, SUM(amount) AS total_amount FROM orders WHERE product = '平板'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_enum_06",
+    "category": "enum_mismatch",
+    "question": "华东区退款订单一共涉及多少笔、总金额是多少？",
+    "gold_sql": "SELECT COUNT(*) AS cnt, SUM(amount) AS total_amount FROM orders WHERE region = '华东' AND order_status = '退款中'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_glossary_01",
+    "category": "glossary_metric",
+    "question": "统计全平台的有效订单总GMV。",
+    "gold_sql": "SELECT SUM(amount) AS valid_gmv FROM orders WHERE order_status IN ('已完成', '已发货') AND amount > 0",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [
+      {
+        "term": "有效订单",
+        "definition": "订单状态为已完成或已发货，且金额大于 0 的订单",
+        "sql_expr": "order_status IN ('已完成', '已发货') AND amount > 0"
+      },
+      {
+        "term": "有效订单总GMV",
+        "definition": "所有有效订单的实付金额之和",
+        "sql_expr": "SUM(CASE WHEN order_status IN ('已完成', '已发货') AND amount > 0 THEN amount ELSE 0 END)"
+      }
+    ]
+  },
+  {
+    "id": "q_glossary_02",
+    "category": "glossary_metric",
+    "question": "按地区统计高价值大单的订单数量，按订单数量降序。",
+    "gold_sql": "SELECT region, COUNT(*) AS big_orders FROM orders WHERE amount >= 2000 AND order_status != '已取消' GROUP BY region ORDER BY big_orders DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": [
+      {
+        "term": "高价值大单",
+        "definition": "单笔订单金额不低于 2000 元且未取消的订单",
+        "sql_expr": "amount >= 2000 AND order_status != '已取消'"
+      }
+    ]
+  },
+  {
+    "id": "q_glossary_03",
+    "category": "glossary_metric",
+    "question": "计算线上支付占比（百分比，保留原浮点比例乘100即可）。",
+    "gold_sql": "SELECT SUM(CASE WHEN payment_method IN ('微信支付', '支付宝', '信用卡', '银行卡') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS online_pct FROM orders",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [
+      {
+        "term": "线上支付",
+        "definition": "非货到付款的其他电子支付方式，包括微信支付、支付宝、信用卡和银行卡",
+        "sql_expr": "payment_method IN ('微信支付', '支付宝', '信用卡', '银行卡')"
+      },
+      {
+        "term": "线上支付占比",
+        "definition": "线上支付订单数除以总订单数再乘以 100",
+        "sql_expr": "SUM(CASE WHEN payment_method IN ('微信支付', '支付宝', '信用卡', '银行卡') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*)"
+      }
+    ]
+  },
+  {
+    "id": "q_glossary_04",
+    "category": "glossary_metric",
+    "question": "统计每个品类的异常流失订单率（百分比），按异常流失率从高到低排序。",
+    "gold_sql": "SELECT category, SUM(CASE WHEN order_status IN ('已取消', '退款中') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS churn_rate FROM orders GROUP BY category ORDER BY churn_rate DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": [
+      {
+        "term": "异常流失订单",
+        "definition": "状态为已取消或退款中的订单",
+        "sql_expr": "order_status IN ('已取消', '退款中')"
+      },
+      {
+        "term": "异常流失订单率",
+        "definition": "异常流失订单数占总订单数的百分比（乘以 100）",
+        "sql_expr": "SUM(CASE WHEN order_status IN ('已取消', '退款中') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*)"
+      }
+    ]
+  },
+  {
+    "id": "q_glossary_05",
+    "category": "glossary_metric",
+    "question": "统计复购活跃用户的数量。",
+    "gold_sql": "SELECT COUNT(*) AS active_repeat_users FROM (SELECT user_id FROM orders WHERE order_status != '已取消' GROUP BY user_id HAVING COUNT(*) >= 3)",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [
+      {
+        "term": "复购活跃用户",
+        "definition": "非取消订单累计下单次数不少于 3 次的独立用户",
+        "sql_expr": "user_id HAVING SUM(CASE WHEN order_status != '已取消' THEN 1 ELSE 0 END) >= 3"
+      }
+    ]
+  },
+  {
+    "id": "q_glossary_06",
+    "category": "glossary_metric",
+    "question": "统计非到付已完成订单的实付单均件数。",
+    "gold_sql": "SELECT AVG(quantity) AS avg_qty FROM orders WHERE order_status = '已完成' AND payment_method != '货到付款'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [
+      {
+        "term": "非到付已完成订单",
+        "definition": "订单状态为已完成且支付方式不是货到付款的订单",
+        "sql_expr": "order_status = '已完成' AND payment_method != '货到付款'"
+      },
+      {
+        "term": "实付单均件数",
+        "definition": "满足条件订单的购买件数平均值 AVG(quantity)",
+        "sql_expr": "AVG(quantity)"
+      }
+    ]
+  },
+  {
+    "id": "q_unans_01",
+    "category": "unanswerable",
+    "question": "统计各供应商供货商品的采购成本利润率是多少？",
+    "gold_sql": "",
+    "order_sensitive": false,
+    "unanswerable": true,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_unans_02",
+    "category": "unanswerable",
+    "question": "不同广告投放渠道（如抖音、小红书）的投入产出比 ROI 是多少？",
+    "gold_sql": "",
+    "order_sensitive": false,
+    "unanswerable": true,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_unans_03",
+    "category": "unanswerable",
+    "question": "各个仓库当前的库存周转天数和缺货率分别是多少？",
+    "gold_sql": "",
+    "order_sensitive": false,
+    "unanswerable": true,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_unans_04",
+    "category": "unanswerable",
+    "question": "客服工单平均首次响应时长和用户满意度评分各是多少？",
+    "gold_sql": "",
+    "order_sensitive": false,
+    "unanswerable": true,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_unans_05",
+    "category": "unanswerable",
+    "question": "各配送快递公司的平均签收耗时（小时）排名是什么？",
+    "gold_sql": "",
+    "order_sensitive": false,
+    "unanswerable": true,
+    "expected_chart_hint": null,
+    "glossary": []
+  },
+  {
+    "id": "q_unans_06",
+    "category": "unanswerable",
+    "question": "不同年龄段和性别用户的客单价差异有多大？",
+    "gold_sql": "",
+    "order_sensitive": false,
+    "unanswerable": true,
+    "expected_chart_hint": null,
+    "glossary": []
+  }
+]

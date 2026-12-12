@@ -145,3 +145,88 @@ class TestEmptyProbeIntegration:
         a = "SELECT * FROM orders WHERE region = '华东';"
         b = "select   *   from orders where region='华东'"
         assert normalize_sql_for_compare(a) == normalize_sql_for_compare(b)
+
+    def test_probe_date_function_returns_min_max_range(self, tmp_path):
+        db_path = str(tmp_path / "dates.db")
+        conn = sqlite3.connect(db_path)
+        try:
+            df = pd.DataFrame({
+                "order_id": [1, 2],
+                "order_date": pd.to_datetime(["2025-07-05 10:00:00", "2026-07-05 20:00:00"]),
+                "amount": [10.0, 20.0],
+            })
+            df.to_sql("orders", conn, if_exists="replace", index=False)
+        finally:
+            conn.close()
+
+        with DataLoader(db_path) as loader:
+            stmt = check_read_query(
+                "SELECT * FROM orders WHERE strftime('%Y', order_date) = '2024'"
+            ).statement
+            preds = extract_filter_predicates(stmt)
+            assert len(preds) == 1
+            assert preds[0]["is_date_func"] is True
+            assert preds[0]["is_text_like"] is False
+
+            findings = probe_filters(loader, "orders", preds)
+            assert len(findings) == 1
+            assert findings[0].matched_zero is True
+            assert "取值范围" in findings[0].hint
+            assert "2025-07-05" in findings[0].hint
+            assert "2026-07-05" in findings[0].hint
+
+
+class TestEmptyProbeFallback:
+    """§0.4 #1: 探针触发后的异常/失败降级兜底，不覆盖已成功执行的合法空结果。"""
+
+    def test_probe_fix_sql_exception_falls_back_to_original_df(self, region_db):
+        eng = QueryEngine(db_path=region_db, enable_cache=False, enable_log=False)
+        eng.llm = FakeLLM("SELECT * FROM orders WHERE region = '火星'")
+
+        def timeout_fix(*args, **kwargs):
+            raise TimeoutError("upstream timeout")
+
+        eng.llm.fix_sql = timeout_fix
+        try:
+            res = eng.ask("火星订单", max_retries=2)
+        finally:
+            eng.close()
+
+        assert res["error"] is None
+        assert res["error_code"] is None
+        assert res["valid"] is True
+        assert res["probed"] is True
+        assert res["row_count"] == 0
+        assert res["sql"] == "SELECT * FROM orders WHERE region = '火星'"
+
+    def test_probe_revised_bad_sql_exhausts_falls_back_to_original_df(self, region_db):
+        eng = QueryEngine(db_path=region_db, enable_cache=False, enable_log=False)
+        eng.llm = FakeLLM("SELECT * FROM orders WHERE region = '火星'")
+        eng.llm.fix_sql = lambda *a, **k: "SELECT bad_col FROM orders WHERE region = '火星'"
+        try:
+            res = eng.ask("火星订单", max_retries=1)
+        finally:
+            eng.close()
+
+        assert res["error"] is None
+        assert res["error_code"] is None
+        assert res["valid"] is True
+        assert res["probed"] is True
+        assert res["row_count"] == 0
+        assert res["sql"] == "SELECT * FROM orders WHERE region = '火星'"
+
+    def test_probe_revised_rejected_sql_falls_back_to_original_df(self, region_db):
+        eng = QueryEngine(db_path=region_db, enable_cache=False, enable_log=False)
+        eng.llm = FakeLLM("SELECT * FROM orders WHERE region = '火星'")
+        eng.llm.fix_sql = lambda *a, **k: "DROP TABLE orders"
+        try:
+            res = eng.ask("火星订单", max_retries=2)
+        finally:
+            eng.close()
+
+        assert res["error"] is None
+        assert res["error_code"] is None
+        assert res["valid"] is True
+        assert res["probed"] is True
+        assert res["row_count"] == 0
+        assert res["sql"] == "SELECT * FROM orders WHERE region = '火星'"

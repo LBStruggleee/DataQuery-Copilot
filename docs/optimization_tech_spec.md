@@ -1,6 +1,6 @@
 # DataQuery-Copilot 优化技术方案（Engineering Spec）
 
-> **状态**：Phase 1（OPT-01 ~ OPT-03）已完成并提交；Phase 2（OPT-04 ~ OPT-06）待实施
+> **状态**：Phase 1（OPT-01 ~ OPT-03）与 Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）已完成；Phase 3（OPT-07）待定
 > **受众**：代码实现 Agent 与工程维护者
 > **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
 > **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
@@ -17,19 +17,19 @@
 | :--- | :--- | :--- | :--- |
 | **Phase 1 (P0)** | **OPT-01** Schema 富上下文 Profiling 与入库统一 | ✅ 已完成 | Commit `b05e281`：`src/data_loader.py`（`optimize_dataframe_dtypes`、`profile_table`、`_execute_raw`、`get_schema_text`）、`api/datasets.py`（`profile_json` 迁移与缓存）、`api/services.py` |
 | **Phase 1 (P0)** | **OPT-02** `sqlglot` AST 只读校验与执行前幻觉纠错 | ✅ 已完成 | Commit `b05e281`：`src/sql_guard.py`（`check_read_query`、`check_schema_names`）、`src/llm_client.py`、`pyproject.toml`、`requirements.txt` |
-| **Phase 1 (P0)** | **OPT-03** 空结果过滤条件自动探针 | ✅ 已完成 | Commit `b05e281`：`src/empty_probe.py`、`src/query_engine.py`（注：需补 0.4 节 #1 探针超时降级兜底） |
-| **Phase 2 (P1)** | **OPT-04** Prompt 精简 + `dataset_glossary` | ⏳ 待实施 | 见第 3.4 节与 0.4 节待加固项 |
-| **Phase 2 (P1)** | **OPT-05** 图表类型识别修复与趋势图增强 | ⏳ 待实施 | 见第 3.5 节 |
-| **Phase 2 (P1)** | **OPT-06** Execution Accuracy 离线评测基准 | ⏳ 待实施 | 见第 3.6 节 |
+| **Phase 1 (P0)** | **OPT-03** 空结果过滤条件自动探针 | ✅ 已完成 | Commit `b05e281`：`src/empty_probe.py`、`src/query_engine.py`（Phase 2 已补探针降级兜底与日期函数范围探查） |
+| **Phase 2 (P1)** | **OPT-04** Prompt 精简 + `dataset_glossary` | ✅ 已完成 | `src/llm_client.py`（`LLM_API_KEY`/`LLM_BASE_URL`、无硬编码 Prompt、`GLOSSARY` 与 `-- UNANSWERABLE:`）、`src/query_engine.py`、`api/datasets.py`、`api/errors.py`、`api/models.py`、`api/services.py`、`api/main.py` |
+| **Phase 2 (P1)** | **OPT-05** 图表类型识别修复与趋势图增强 | ✅ 已完成 | `src/visualizer.py`（`_is_temporal_series`、`detect_chart_type` 数值列与行数校验、`line_chart` 稀疏 X 刻度）、`tests/test_visualizer.py` |
+| **Phase 2 (P1)** | **OPT-06** Execution Accuracy 离线评测基准 | ✅ 已完成 | `eval/datasets/orders_bench.json`（36 题 / 6 类）、`eval/run_eval.py`（`results_match` 与双臂对照）、`eval/README.md`、`tests/test_eval_runner.py` |
 | **Phase 3 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ⏳ 待定 | 见第 3.7 节 |
 
 ### 0.2 当前验证基线与本地测试环境
 
 - **运行时依赖**：已安装 `sqlglot==30.40.0`（已在 `pyproject.toml` 和 `requirements.txt` 声明 `sqlglot>=25.0.0`）。
 - **测试状态**：
-  - 后端：`python -m pytest tests/ -q` → **296 passed**（含新增 `tests/test_sql_guard.py`、`tests/test_empty_probe.py` 及扩充的 `test_data_loader.py` / `test_datasets.py`）。注意 `tests/test_docs_sync.py` 会强制校验 `README.md` 与 `docs/v1_contract_proposal.md` 中的后端测试总数，后续新增测试需同步更新数字。
+  - 后端：`python -m pytest tests/ -q` → **327 passed**（Phase 2 新增 `tests/test_glossary.py`、`tests/test_eval_runner.py` 并扩充 `test_sql_guard.py`、`test_empty_probe.py`、`test_llm_client.py`、`test_visualizer.py`、`test_api_v1.py`）。`tests/test_docs_sync.py` 已与 `README.md`、`docs/v1_contract_proposal.md` 同步。
   - 前端：`vitest run` → **24 passed**，`tsc --noEmit` 与 `vite build` 通过。
-  - 静态检查：`ruff check src/sql_guard.py src/empty_probe.py tests/test_sql_guard.py tests/test_empty_probe.py` → 0 errors；新增/修改核心模块 `mypy` 0 errors。
+  - 静态检查：`ruff check` 与 `mypy` 已覆盖 Phase 2 新增与主要改造模块。
 - **本地测试 `.env`（严禁提交/推送）**：根目录已建立 `.env`（位于 `.gitignore` 第 1 行），配置 OpenAI 兼容测试入口 `LLM_BASE_URL=https://discovery-api.intern-ai.org.cn/v1`，常用测试模型 `Sage-S2.1-Flash`。
 
 ### 0.3 真模型实测记录（`Sage-S2.1-Flash` / `data/query.db` 5,000 行）
@@ -43,12 +43,16 @@
     - **N5（高基数商品“平板电脑”）**：由 OPT-03 空结果探针捞出真实 `product` 样本后自动改写为 `LIKE '%平板%'`，精准命中 `301 件 / 659,181.65`（OLD 静默返回 `None`）。
     - **N6（东北大额“数码电子”）**：由 OPT-01 画像直接命中 `'电子产品'`，一次返回 `103`（OLD 静默返回 `0`）。
     - **N8（2024 年海外真实 0 行边界）**：首次查询已正确返回 `0`，进入 OPT-03 二次复核时因上游 LLM 接口超时（103.31s）返回了 `SQL_GENERATION_FAILED`。
+- **Round 3（OPT-06 `orders_bench.json` 6 分类抽测 `--per-category 2`，共 12 题）**：
+  - Baseline（OPT-01~03 与 glossary 关闭）：`8/12 (66.7%)` | `false_empty=1 (10.0%)` | `avg=13.722s` | `chart=3/4`（`enum_mismatch` 0/2、`glossary_metric` 0/2）
+  - Enhanced（Phase 1 + Phase 2 全开）：**`12/12 (100.0%)`** | `false_empty=0 (0.0%)` | `retries=0` | `avg=6.317s` | `chart=4/4` | `Fixed=4 (q_enum_01, q_enum_02, q_glossary_01, q_glossary_02), Regressed=0`。
+  - **额外发现并修复**：Round 3 首跑曾暴露 `sqlglot` 把分号后尾随 `-- 注释`解析成第二个 `exp.Semicolon` 节点并误拒单条 `SELECT` 的问题，已在 `src/sql_guard.py` 过滤 `exp.Semicolon` 并更新 Prompt 规则 6 后全部放行。
 
-### 0.4 实测暴露的待加固项（Phase 2 开头优先处理）
+### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
-1. **OPT-03 探针异常降级兜底（高优）**：在 `src/query_engine.py` 中，空结果探针是在主 SQL 已成功执行出结果 `df` 之后才触发的辅助纠错。若探针触发的 `fix_sql()` 抛出超时/网络异常，或修正后 SQL 校验失败/执行报错，**必须记录 warning 并降级保留返回原始已执行成功的 `df`**，绝不能把原本合法的空结果覆盖成 `SQL_GENERATION_FAILED` 或 `EXECUTION_FAILED`。
-2. **OPT-03 日期函数列范围探查优化**：类似 `STRFTIME('%Y', order_date) = '2024'` 的谓词目前在 `empty_probe.py` 中按 `is_text_like=True` 执行 `SELECT DISTINCT ... LIMIT 10`，返回 10 条乱序时间戳；后续应对底层列类型为日期/时间戳（或包裹 `strftime`/`date` 的列）优先返回 `MIN(col) ~ MAX(col)` 区间，能更直观暴露数据时间跨度（如 `2025-07-05 ~ 2026-07-05`）。
-3. **`LLMClient` 支持 `LLM_BASE_URL` / `LLM_API_KEY`**：目前 `src/llm_client.py` 仅默认读取 `DEEPSEEK_API_KEY` 与硬编码 `https://api.deepseek.com/v1`，需补充兼容 `LLM_BASE_URL` 与 `LLM_API_KEY` 环境变量读取，以便 CLI、Web API 与 OPT-06 `eval/run_eval.py` 无缝切换兼容接口。
+1. **OPT-03 探针异常降级兜底（✅ 已完成）**：已在 `src/query_engine.py` 为空结果探针链路加入 `probe_fallback` 与 `_restore_probe_fallback()`，覆盖 `fix_sql` 超时/异常、被拒 SQL、不可回答与后续迭代失败，确保始终保留原始合法空 `df`。
+2. **OPT-03 日期函数列范围探查优化（✅ 已完成）**：已在 `src/empty_probe.py` 识别 `strftime`/`date`/`datetime` 等日期函数及 `DATE`/`TIME`/`TIMESTAMP` 列类型，统一返回 `MIN(col) ~ MAX(col)` 区间提示。
+3. **`LLMClient` 支持 `LLM_BASE_URL` / `LLM_API_KEY`（✅ 已完成）**：已在 `src/llm_client.py` 与 `api/services.py` 支持 `LLM_API_KEY`（优先）/ `DEEPSEEK_API_KEY` 与 `LLM_BASE_URL` 环境变量。
 
 ---
 
@@ -391,7 +395,7 @@ class ProbeFinding:
 | Create | `src/sql_guard.py`、`src/empty_probe.py`、`tests/test_sql_guard.py`、`tests/test_empty_probe.py` | 多语句/嵌套写节点/扩展函数拦截；CTE/子查询别名不误报；`did you mean` 建议；0 行 & 纯聚合 `0/NULL` 触发；单次探针与等价 SQL 收敛 |
 | Modify | `pyproject.toml`、`requirements.txt`、`src/data_loader.py`、`src/llm_client.py`、`src/query_engine.py`、`api/datasets.py`、`api/services.py` | 前导零保护；`profile_table` 低基数/全 NULL/截断；Web 上传调用 `optimize_dataframe_dtypes` 与 `profile_json` 迁移；`QueryEngine` 全链路集成 |
 
-### Phase 2（P1 — 待实施）：OPT-04 + OPT-05 + OPT-06 + 0.4 待加固项
+### Phase 2（P1 — 已完成）：OPT-04 + OPT-05 + OPT-06 + 0.4 待加固项
 | 类型 | 文件 | 核心测试点（`tests/`） |
 | :--- | :--- | :--- |
 | Create | `eval/README.md`、`eval/datasets/orders_bench.json`、`eval/run_eval.py`、`tests/test_glossary.py`、`tests/test_eval_runner.py` | Glossary CRUD 与上限校验；`-- UNANSWERABLE:` 识别与 422 映射；确定性结果集比对（顺序无关/浮点容差） |

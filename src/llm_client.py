@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 # 单次 LLM 调用超时（秒），可用环境变量 LLM_TIMEOUT_SECONDS 覆盖
 DEFAULT_TIMEOUT_SECONDS = 30.0
+# 默认 OpenAI 兼容 API 地址，可用环境变量 LLM_BASE_URL 覆盖
+DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 # SDK 内建重试：连接错误/408/429/5xx 自动指数退避重试（瞬时故障容错）
 SDK_MAX_RETRIES = 2
 
@@ -54,12 +56,12 @@ class LLMClient:
         self,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
-        base_url: str = "https://api.deepseek.com/v1",
+        base_url: Optional[str] = None,
         timeout: Optional[float] = None,
     ):
-        self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY", "")
-        self.model = model or os.getenv("MODEL_NAME", "deepseek-chat")
-        self.base_url = base_url
+        self.api_key: str = api_key or os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or ""
+        self.model: str = model or os.getenv("MODEL_NAME") or "deepseek-chat"
+        self.base_url: str = base_url or os.getenv("LLM_BASE_URL") or DEFAULT_BASE_URL
         # 显式超时（默认 30s，环境变量 LLM_TIMEOUT_SECONDS 可覆盖），
         # 避免 SDK 默认 600s 的挂起把线程池 worker 长时间占死
         self.timeout = _resolve_timeout(timeout)
@@ -68,8 +70,8 @@ class LLMClient:
             raise ValueError(
                 "请先配置 API Key！\n"
                 "1. 复制 .env.example 为 .env\n"
-                "2. 在 .env 中填入你的 DEEPSEEK_API_KEY\n"
-                "3. 注册地址: https://platform.deepseek.com"
+                "2. 在 .env 中填入你的 LLM_API_KEY 或 DEEPSEEK_API_KEY\n"
+                "3. DeepSeek 注册地址: https://platform.deepseek.com"
             )
 
         self.client = OpenAI(
@@ -79,18 +81,24 @@ class LLMClient:
             max_retries=SDK_MAX_RETRIES,
         )
 
-    def generate_sql(self, question: str, schema_text: str) -> str:
+    def generate_sql(
+        self,
+        question: str,
+        schema_text: str,
+        glossary_text: Optional[str] = None,
+    ) -> str:
         """
         根据自然语言问题和数据库 schema 生成 SQL
 
         Args:
             question: 用户的自然语言问题，如"上个月销售额最高的品类"
             schema_text: 数据库表结构描述（来自 DataLoader.get_schema_text）
+            glossary_text: 可选业务口径与术语定义文本（OPT-04）
 
         Returns:
             SQL 查询语句字符串
         """
-        system_prompt = self._build_system_prompt(schema_text)
+        system_prompt = self._build_system_prompt(schema_text, glossary_text=glossary_text)
         user_prompt = self._build_user_prompt(question)
 
         response = self.client.chat.completions.create(
@@ -103,7 +111,7 @@ class LLMClient:
             max_tokens=2000,
         )
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = (response.choices[0].message.content or "").strip()
         sql = self._extract_sql(raw_output)
 
         # 调试信息走 logging（debug 级别），避免 API 服务下混入服务器日志/泄露内容
@@ -112,39 +120,32 @@ class LLMClient:
 
         return sql
 
-    def _build_system_prompt(self, schema_text: str) -> str:
+    def _build_system_prompt(
+        self, schema_text: str, glossary_text: Optional[str] = None
+    ) -> str:
         """
-        构建 System Prompt — Prompt 工程的核心
-
-        设计要点:
-        1. 明确角色：你是一个 SQL 专家
-        2. 提供完整的表结构信息
-        3. 约束输出格式：只返回 SQL，不要多余解释
-        4. 安全约束：只允许 SELECT，禁止修改数据
+        构建 System Prompt — Prompt 工程的核心（OPT-04 精简无硬编码示例 + Glossary 注入 + 拒答边界）
         """
-        return f"""你是一个专业的 SQL 数据分析师。
-
-数据库表结构如下：
-{schema_text}
-
-请根据用户的问题，生成对应的 SQLite 查询语句。
-
-规则：
-1. 只生成 SELECT 语句，禁止使用 INSERT/UPDATE/DELETE/DROP 等修改数据的操作
-2. 使用标准 SQLite 语法
-3. 日期处理使用 strftime() 或 date() 函数
-4. 重要：先写完整的 SQL 语句，注释放在 SQL 后面（不要先写注释再写 SQL）
-5. 只返回 SQL 语句，用 ```sql 代码块包裹，不要其他解释
-
-示例：
-用户问题: 各品类的销售总额
-回复:
-```sql
-SELECT category, SUM(amount) as total_sales
-FROM orders
-GROUP BY category
-ORDER BY total_sales DESC
-```"""
+        cleaned_glossary = (glossary_text or "").strip()
+        glossary_block = (
+            f"\n业务口径与术语定义 (GLOSSARY)：\n{cleaned_glossary}\n"
+            if cleaned_glossary
+            else ""
+        )
+        return (
+            "你是一个专业的 SQLite 只读数据分析师。\n\n"
+            "数据库表结构如下：\n"
+            f"{schema_text}\n"
+            f"{glossary_block}\n"
+            "请根据用户的问题与表结构，生成对应的 SQLite 查询语句。\n\n"
+            "规则：\n"
+            "1. 只生成单条只读 SQLite 查询语句（SELECT 或 WITH ... SELECT），禁止 INSERT/UPDATE/DELETE/DROP/PRAGMA/ATTACH 等任何修改或系统操作\n"
+            "2. 日期时间处理优先使用 strftime() 或 date() 函数\n"
+            "3. 输出列形状：只 SELECT 问题明确请求的列并按提问出现顺序排列；未明确要求统计汇总或 Top-N 时不要擅自增加 GROUP BY 或 LIMIT\n"
+            "4. 口径优先：若 GLOSSARY 中定义了相关业务术语，严格按其 sql_expr 或业务定义计算\n"
+            "5. 不可回答边界：当问题所需核心实体、维度或指标在表结构及 GLOSSARY 中均完全缺失且无法合理映射或计算时，严禁编造列名，仅返回单行注释 `-- UNANSWERABLE: <简要缺失原因>`\n"
+            "6. 只返回纯 SQL 语句（或上述 `-- UNANSWERABLE:` 注释），不要附带多余解释或尾部注释，用 ```sql 代码块包裹"
+        )
 
     def _build_user_prompt(self, question: str) -> str:
         """构建用户消息"""
@@ -170,13 +171,25 @@ ORDER BY total_sales DESC
         if match:
             return match.group(1).strip()
 
-        # 如果没有代码块，尝试直接提取 SELECT 语句
-        lines = raw_output.strip().split("\n")
+        # 如果没有代码块，优先识别约定拒答注释 -- UNANSWERABLE: ...
+        stripped_raw = raw_output.strip()
+        for line in stripped_raw.splitlines():
+            line_s = line.strip()
+            if re.match(r"^--\s*UNANSWERABLE\s*:", line_s, re.IGNORECASE):
+                return line_s
+
+        # 否则尝试直接提取 SELECT / WITH 语句（兼容前导注释）
+        lines = stripped_raw.split("\n")
         sql_lines = []
         in_sql = False
         for line in lines:
             stripped = line.strip()
-            if stripped.upper().startswith("SELECT") or stripped.startswith("--"):
+            upper = stripped.upper()
+            if (
+                upper.startswith("SELECT")
+                or upper.startswith("WITH")
+                or stripped.startswith("--")
+            ):
                 in_sql = True
             if in_sql:
                 sql_lines.append(line)
@@ -187,7 +200,7 @@ ORDER BY total_sales DESC
             return "\n".join(sql_lines).strip().rstrip(";")
 
         # 最后兜底：返回原始输出
-        return raw_output.strip()
+        return stripped_raw
 
     def validate_sql(self, sql: str) -> bool:
         """
@@ -209,6 +222,7 @@ ORDER BY total_sales DESC
         failed_sql: str,
         error_message: str,
         history: Optional[list] = None,
+        glossary_text: Optional[str] = None,
     ) -> str:
         """
         SQL 自动修正 — 当执行失败时，把错误信息回传给 LLM 让它修正
@@ -222,11 +236,12 @@ ORDER BY total_sales DESC
             error_message: 数据库返回的错误信息
             history: 历次失败的尝试列表，元素为 {"sql": ..., "error": ...}，
                      会写入 prompt 避免修正时原样重放旧写法
+            glossary_text: 可选业务口径与术语定义文本（OPT-04）
 
         Returns:
             修正后的 SQL 字符串
         """
-        system_prompt = self._build_system_prompt(schema_text)
+        system_prompt = self._build_system_prompt(schema_text, glossary_text=glossary_text)
 
         # 历次失败记录（不含当前这次），让 LLM 看到完整的失败轨迹
         prior_attempts = history or []
@@ -270,7 +285,7 @@ ORDER BY total_sales DESC
             max_tokens=2000,
         )
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = (response.choices[0].message.content or "").strip()
         sql = self._extract_sql(raw_output)
 
         logger.debug("LLM 修正后的 SQL:\n%s", sql)

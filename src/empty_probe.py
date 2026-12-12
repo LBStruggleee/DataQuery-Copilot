@@ -33,6 +33,20 @@ _PREDICATE_TYPES = (
     exp.Between,
 )
 _TEXT_PREDICATES = (exp.EQ, exp.In, exp.Like, exp.ILike)
+_DATE_FUNC_NODES = tuple(
+    cls
+    for cls in (
+        getattr(exp, "TimeToStr", None),
+        getattr(exp, "StrToTime", None),
+        getattr(exp, "StrToDate", None),
+        getattr(exp, "Date", None),
+        getattr(exp, "DateStrToDate", None),
+        getattr(exp, "TsOrDsToDate", None),
+        getattr(exp, "TsOrDsToTimestamp", None),
+    )
+    if cls is not None
+)
+_DATE_ANON_FUNCS = {"strftime", "date", "datetime", "time", "julianday", "unixepoch"}
 _DISALLOWED_INSIDE = (exp.AggFunc, exp.Window, exp.Subquery, exp.Select)
 _MAX_FILTERS = 4
 _MAX_SAMPLES = 10
@@ -101,6 +115,16 @@ def should_probe_empty_result(
     )
 
 
+def _has_date_function(node: exp.Expr) -> bool:
+    """判断谓词中是否包裹了 SQLite 常见日期/时间函数。"""
+    for fn in node.find_all(exp.Func):
+        if _DATE_FUNC_NODES and isinstance(fn, _DATE_FUNC_NODES):
+            return True
+        if isinstance(fn, exp.Anonymous) and str(fn.this).lower() in _DATE_ANON_FUNCS:
+            return True
+    return False
+
+
 def extract_filter_predicates(
     statement: exp.Expr, max_filters: int = _MAX_FILTERS
 ) -> list[dict[str, Any]]:
@@ -140,11 +164,17 @@ def extract_filter_predicates(
                 continue
             seen_sql.add(pred_sql)
 
+            is_date_func = _has_date_function(node)
+            is_text_like = (
+                not is_date_func
+                and isinstance(node, _TEXT_PREDICATES)
+                and any(lit.is_string for lit in lits)
+            )
             found.append({
                 "column": col_name,
                 "predicate_sql": pred_sql,
-                "is_text_like": isinstance(node, _TEXT_PREDICATES)
-                and any(lit.is_string for lit in lits),
+                "is_date_func": is_date_func,
+                "is_text_like": is_text_like,
                 "keywords": [
                     str(lit.this).strip("%_")
                     for lit in lits
@@ -175,6 +205,10 @@ def probe_filters(
     loader.validate_table_name(table_name)
     table_info = loader.get_table_info(table_name)
     col_map = {c["name"].lower(): c["name"] for c in table_info.get("columns", [])}
+    col_type_map = {
+        c["name"].lower(): str(c.get("type") or "").upper()
+        for c in table_info.get("columns", [])
+    }
     findings: list[ProbeFinding] = []
 
     for pred in predicates:
@@ -203,7 +237,10 @@ def probe_filters(
             )
             continue
 
-        hint = _collect_column_hint(loader, table_name, real_col, col_escaped, pred)
+        col_type = col_type_map.get(col_raw.lower(), "")
+        hint = _collect_column_hint(
+            loader, table_name, real_col, col_escaped, pred, col_type=col_type
+        )
         findings.append(
             ProbeFinding(
                 column=real_col,
@@ -222,9 +259,13 @@ def _collect_column_hint(
     real_col: str,
     col_escaped: str,
     pred: dict[str, Any],
+    col_type: str = "",
 ) -> str:
     """采集单独匹配为 0 行的列的真实存储值或极值范围。"""
-    if pred.get("is_text_like"):
+    is_temporal_col = bool(pred.get("is_date_func")) or any(
+        tok in col_type for tok in ("DATE", "TIME")
+    )
+    if pred.get("is_text_like") and not is_temporal_col:
         keywords = pred.get("keywords") or []
         like_samples: list[Any] = []
         for kw in keywords[:2]:

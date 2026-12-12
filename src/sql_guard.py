@@ -115,7 +115,9 @@ def check_read_query(sql: str, dialect: str = "sqlite") -> GuardResult:
             is_security_violation=is_sec,
         )
 
-    statements = [s for s in parsed if s is not None]
+    statements = [
+        s for s in parsed if s is not None and not isinstance(s, exp.Semicolon)
+    ]
     if len(statements) != 1:
         return GuardResult(
             valid=False,

@@ -24,8 +24,10 @@ from .datasets import (
     MAX_UPLOAD_BYTES,
     init_dataset_tables,
     list_datasets,
+    list_glossary,
     register_upload,
     remove_dataset,
+    replace_glossary,
     resolve_table,
 )
 from .errors import APIError, ErrorCode
@@ -34,6 +36,8 @@ from .metrics import MetricsMiddleware, record_query, snapshot
 from .models import (
     ApiEnvelope,
     DatasetInfo,
+    GlossaryItem,
+    GlossaryUpdateRequest,
     HealthResponse,
     MetricsData,
     QualityResponse,
@@ -183,7 +187,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["*"],
     )
     application.add_middleware(MetricsMiddleware)
@@ -377,6 +381,70 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 status_code=500,
                 content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "文件上传失败"), None, request_id),
+            )
+
+    @application.get(
+        "/api/v1/datasets/{dataset_id}/glossary",
+        response_model=ApiEnvelope[list[GlossaryItem]],
+    )
+    def get_glossary_v1(
+        dataset_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            items = list_glossary(service.db_path, dataset_id)
+            return _envelope("OK", "ok", items, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 get glossary failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取业务词典失败"), None, request_id),
+            )
+
+    @application.put(
+        "/api/v1/datasets/{dataset_id}/glossary",
+        response_model=ApiEnvelope[list[GlossaryItem]],
+    )
+    def update_glossary_v1(
+        dataset_id: str,
+        payload: GlossaryUpdateRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            raw_items = [item.model_dump() for item in payload.items]
+            items = replace_glossary(service.db_path, dataset_id, raw_items)
+            return _envelope("OK", "ok", items, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 update glossary failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "保存业务词典失败"), None, request_id),
             )
 
     return application
