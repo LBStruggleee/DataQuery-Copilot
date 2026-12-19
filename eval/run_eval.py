@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import numbers
@@ -176,6 +177,18 @@ def format_case_glossary(glossary_items: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def format_case_examples(example_items: Sequence[dict[str, Any]]) -> str:
+    """将评测题目附带的 verified_examples 格式化为 QueryEngine 可接收文本。"""
+    lines: list[str] = []
+    for item in example_items:
+        question = str(item.get("question") or "").strip()
+        sql = str(item.get("sql") or "").strip()
+        if not question or not sql:
+            continue
+        lines.append(f"- 问题: {question}\n  SQL: {sql}")
+    return "\n".join(lines)
+
+
 def load_benchmark(
     dataset_path: str | Path,
     categories: Sequence[str] | None = None,
@@ -247,6 +260,8 @@ def _build_multi_engine(
     model: str | None = None,
     table_profiles: dict[str, dict[str, Any]] | None = None,
     relations: Sequence[Any] | None = None,
+    examples_text: str = "",
+    examples_enabled: bool = True,
 ) -> QueryEngine:
     is_enhanced = mode == "enhanced"
     kwargs: dict[str, Any] = {
@@ -260,6 +275,11 @@ def _build_multi_engine(
         "enable_fanout_guard": is_enhanced,
         "glossary_text": (glossary_text or None) if is_enhanced else None,
     }
+    init_params = inspect.signature(QueryEngine.__init__).parameters
+    if "examples_text" in init_params:
+        kwargs["examples_text"] = (
+            (examples_text or None) if (is_enhanced and examples_enabled) else None
+        )
     if len(table_names) > 1:
         kwargs["table_names"] = list(table_names)
         if is_enhanced:
@@ -339,7 +359,7 @@ def evaluate_case(
             else:
                 chart_match = False
 
-    gold_tbl_cnt = int(case.get("gold_table_count") or (len(allowed_tbls) if len(allowed_tbls) > 1 else 1))
+    gold_tbl_cnt = int(case.get("gold_table_count") or max(1, len(allowed_tbls)))
     table_scope = "multi_table" if gold_tbl_cnt >= 2 else "single_table"
 
     return {
@@ -391,8 +411,9 @@ def run_mode(
     db_path: str = DEFAULT_DB_PATH,
     table_name: str = DEFAULT_TABLE,
     model: str | None = None,
-    engine_factory: Callable[[str, str], QueryEngine] | None = None,
+    engine_factory: Callable[..., QueryEngine] | None = None,
     scoring: str = "strict",
+    examples_enabled: bool = True,
 ) -> dict[str, Any]:
     """在指定模式（baseline / enhanced）下跑完整批题目并汇总多维度分项指标。"""
     if mode not in {"baseline", "enhanced"}:
@@ -402,8 +423,19 @@ def run_mode(
 
     records: list[dict[str, Any]] = []
     loaders: dict[str, DataLoader] = {}
-    cached_engines: dict[tuple[str, tuple[str, ...], str], QueryEngine] = {}
+    cached_engines: dict[tuple[str, tuple[str, ...], str, str], QueryEngine] = {}
     meta_cache: dict[tuple[str, tuple[str, ...]], tuple[dict[str, dict[str, Any]], list[Any]]] = {}
+
+    factory_accepts_examples = False
+    if engine_factory is not None:
+        try:
+            sig = inspect.signature(engine_factory)
+            params = list(sig.parameters.values())
+            factory_accepts_examples = len(params) >= 3 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+            )
+        except (TypeError, ValueError):
+            factory_accepts_examples = False
 
     try:
         total_cases = len(cases)
@@ -418,14 +450,21 @@ def run_mode(
 
             glossary_text = format_case_glossary(case.get("glossary") or [])
             glossary_key = glossary_text if mode == "enhanced" else ""
+            examples_text = format_case_examples(case.get("verified_examples") or [])
+            examples_key = examples_text if (mode == "enhanced" and examples_enabled) else ""
             eng_cache_key = (
-                ("", (), glossary_key)
+                ("", (), glossary_key, examples_key if factory_accepts_examples else "")
                 if engine_factory is not None
-                else (case_db, tables_key, glossary_key)
+                else (case_db, tables_key, glossary_key, examples_key)
             )
             if eng_cache_key not in cached_engines:
                 if engine_factory is not None:
-                    cached_engines[eng_cache_key] = engine_factory(mode, glossary_key)
+                    if factory_accepts_examples:
+                        cached_engines[eng_cache_key] = engine_factory(
+                            mode, glossary_key, examples_key
+                        )
+                    else:
+                        cached_engines[eng_cache_key] = engine_factory(mode, glossary_key)
                 else:
                     profiles_map: dict[str, dict[str, Any]] = {}
                     relations: list[Any] = []
@@ -448,6 +487,8 @@ def run_mode(
                         model=model,
                         table_profiles=profiles_map,
                         relations=relations,
+                        examples_text=examples_key,
+                        examples_enabled=examples_enabled,
                     )
 
             rec = evaluate_case(
@@ -485,6 +526,7 @@ def run_mode(
     return {
         "mode": mode,
         "scoring": scoring,
+        "examples_enabled": bool(examples_enabled),
         "total": total,
         "passed": passed_count,
         "accuracy": round(passed_count / total, 4) if total else 0.0,
@@ -621,6 +663,20 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--per-category", type=int, default=None, help="每个分类最多取前 N 题")
     parser.add_argument("--per-difficulty", type=int, default=None, help="每个难度最多取前 N 题")
     parser.add_argument("--limit", type=int, default=None, help="最多运行前 N 题")
+    ex_group = parser.add_mutually_exclusive_group()
+    ex_group.add_argument(
+        "--examples-enabled",
+        dest="examples_enabled",
+        action="store_true",
+        default=True,
+        help="在 enhanced 模式下注入题目 verified_examples（默认开启）",
+    )
+    ex_group.add_argument(
+        "--no-examples",
+        dest="examples_enabled",
+        action="store_false",
+        help="禁用题目 verified_examples 注入（用于消融对照）",
+    )
     parser.add_argument("--out", default=None, help="输出 JSON 报告路径")
     return parser.parse_args(argv)
 
@@ -652,6 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             table_name=args.table,
             model=args.model,
             scoring=args.scoring,
+            examples_enabled=args.examples_enabled,
         )
         enhanced = run_mode(
             "enhanced",
@@ -660,6 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             table_name=args.table,
             model=args.model,
             scoring=args.scoring,
+            examples_enabled=args.examples_enabled,
         )
         payload: dict[str, Any] = compare_reports(baseline, enhanced)
     else:
@@ -670,6 +728,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             table_name=args.table,
             model=args.model,
             scoring=args.scoring,
+            examples_enabled=args.examples_enabled,
         )
 
     print(format_summary_table(payload))

@@ -1,0 +1,174 @@
+[
+  {
+    "id": "q_ex_01",
+    "category": "tricky_alias",
+    "question": "统计食品品类在华东区的总销售额和购买件数。",
+    "gold_sql": "SELECT SUM(amount) AS total_amount, SUM(quantity) AS total_qty FROM orders WHERE category = '食品饮料' AND region = '华东'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "食品品类在华南区一共卖出多少件商品？",
+        "sql": "SELECT SUM(quantity) AS total_qty FROM orders WHERE category = '食品饮料' AND region = '华南'"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_02",
+    "category": "tricky_alias",
+    "question": "查询平板电脑使用微信付款的订单数量和总金额。",
+    "gold_sql": "SELECT COUNT(*) AS cnt, SUM(amount) AS total_amount FROM orders WHERE product = '平板' AND payment_method = '微信支付'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "平板电脑的总销量和销售额分别是多少？",
+        "sql": "SELECT SUM(quantity) AS total_qty, SUM(amount) AS total_amount FROM orders WHERE product = '平板'"
+      },
+      {
+        "question": "微信付款的订单一共有多少笔？",
+        "sql": "SELECT COUNT(*) AS cnt FROM orders WHERE payment_method = '微信支付'"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_03",
+    "category": "tricky_alias",
+    "question": "图书类在东北大区有多少笔订单，平均客单价是多少？",
+    "gold_sql": "SELECT COUNT(*) AS cnt, AVG(amount) AS avg_amount FROM orders WHERE category = '图书文具' AND region = '东北'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "图书品类的平均订单金额是多少？",
+        "sql": "SELECT AVG(amount) AS avg_amount FROM orders WHERE category = '图书文具'"
+      },
+      {
+        "question": "东北大区数码电子类订单有多少笔？",
+        "sql": "SELECT COUNT(*) AS cnt FROM orders WHERE region = '东北' AND category = '电子产品'"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_04",
+    "category": "multi_condition",
+    "question": "统计2026年非到付且状态为已完成的订单数量和总金额。",
+    "gold_sql": "SELECT COUNT(*) AS cnt, SUM(amount) AS total_amount FROM orders WHERE strftime('%Y', order_date) = '2026' AND payment_method != '货到付款' AND order_status = '已完成'",
+    "order_sensitive": false,
+    "unanswerable": false,
+    "expected_chart_hint": null,
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "统计2025年非到付已完成订单的平均件数。",
+        "sql": "SELECT AVG(quantity) AS avg_qty FROM orders WHERE strftime('%Y', order_date) = '2025' AND payment_method != '货到付款' AND order_status = '已完成'"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_05",
+    "category": "multi_condition",
+    "question": "排除已取消和退款中订单后，统计购买件数至少为2件的各品类总销售额，按销售额降序。",
+    "gold_sql": "SELECT category, SUM(amount) AS total_sales FROM orders WHERE order_status NOT IN ('已取消', '退款中') AND quantity >= 2 GROUP BY category ORDER BY total_sales DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "排除已取消和退款中订单后，各地区的订单数量是多少，按订单数降序？",
+        "sql": "SELECT region, COUNT(*) AS cnt FROM orders WHERE order_status NOT IN ('已取消', '退款中') GROUP BY region ORDER BY cnt DESC"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_06",
+    "category": "kpi_ratio",
+    "question": "按地区计算线上支付订单占比（百分比），按占比降序排列。",
+    "gold_sql": "SELECT region, SUM(CASE WHEN payment_method IN ('微信支付', '支付宝', '信用卡', '银行卡') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS online_pct FROM orders GROUP BY region ORDER BY online_pct DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "计算全平台的线上支付占比（百分比）。",
+        "sql": "SELECT SUM(CASE WHEN payment_method IN ('微信支付', '支付宝', '信用卡', '银行卡') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS online_pct FROM orders"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_07",
+    "category": "kpi_ratio",
+    "question": "计算各地区的异常流失订单率（百分比），按流失率从高到低排序。",
+    "gold_sql": "SELECT region, SUM(CASE WHEN order_status IN ('已取消', '退款中') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS churn_rate FROM orders GROUP BY region ORDER BY churn_rate DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "统计每个品类的异常流失订单率（百分比），按异常流失率从高到低排序。",
+        "sql": "SELECT category, SUM(CASE WHEN order_status IN ('已取消', '退款中') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS churn_rate FROM orders GROUP BY category ORDER BY churn_rate DESC"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_08",
+    "category": "kpi_ratio",
+    "question": "统计各品类有效订单GMV占该品类总销售额的百分比，按有效GMV占比降序。",
+    "gold_sql": "SELECT category, SUM(CASE WHEN order_status IN ('已完成', '已发货') AND amount > 0 THEN amount ELSE 0.0 END) * 100.0 / NULLIF(SUM(amount), 0) AS valid_gmv_pct FROM orders GROUP BY category ORDER BY valid_gmv_pct DESC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "bar",
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "统计全平台有效订单总GMV。",
+        "sql": "SELECT SUM(amount) AS valid_gmv FROM orders WHERE order_status IN ('已完成', '已发货') AND amount > 0"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_09",
+    "category": "monthly_trend",
+    "question": "按月统计2026年高价值大单（金额>=2000且未取消）的订单数和总金额，按月份升序（YYYY-MM）。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, COUNT(*) AS big_orders, SUM(amount) AS big_amount FROM orders WHERE strftime('%Y', order_date) = '2026' AND amount >= 2000 AND order_status != '已取消' GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "按地区统计高价值大单的订单数量。",
+        "sql": "SELECT region, COUNT(*) AS big_orders FROM orders WHERE amount >= 2000 AND order_status != '已取消' GROUP BY region ORDER BY big_orders DESC"
+      },
+      {
+        "question": "按月统计已完成订单的数量和销售额（YYYY-MM）。",
+        "sql": "SELECT strftime('%Y-%m', order_date) AS month, COUNT(*) AS cnt, SUM(amount) AS total_amount FROM orders WHERE order_status = '已完成' GROUP BY month ORDER BY month ASC"
+      }
+    ]
+  },
+  {
+    "id": "q_ex_10",
+    "category": "monthly_trend",
+    "question": "按月统计2025年下半年（2025-07-01至2025-12-31）的异常流失订单率（百分比），按月份升序（YYYY-MM）。",
+    "gold_sql": "SELECT strftime('%Y-%m', order_date) AS month, SUM(CASE WHEN order_status IN ('已取消', '退款中') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS churn_rate FROM orders WHERE date(order_date) BETWEEN '2025-07-01' AND '2025-12-31' GROUP BY month ORDER BY month ASC",
+    "order_sensitive": true,
+    "unanswerable": false,
+    "expected_chart_hint": "line",
+    "glossary": [],
+    "verified_examples": [
+      {
+        "question": "2025年下半年每个月的总销量趋势是什么（YYYY-MM）？",
+        "sql": "SELECT strftime('%Y-%m', order_date) AS month, SUM(quantity) AS total_qty FROM orders WHERE date(order_date) BETWEEN '2025-07-01' AND '2025-12-31' GROUP BY month ORDER BY month ASC"
+      }
+    ]
+  }
+]

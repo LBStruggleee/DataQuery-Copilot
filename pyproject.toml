@@ -31,6 +31,12 @@ dev = [
 mcp = [
     "mcp>=1.0.0",
 ]
+postgres = [
+    "psycopg[binary]>=3.1.0",
+]
+mysql = [
+    "pymysql>=1.1.0",
+]
 
 [project.scripts]
 dataquery-copilot = "src.cli:main"
