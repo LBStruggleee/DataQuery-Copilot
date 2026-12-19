@@ -25,6 +25,15 @@ export interface ApiEnvelope<T> {
   request_id: string;
 }
 
+export interface QueryTrace {
+  matched_glossary?: Array<Record<string, unknown>>;
+  matched_examples?: Array<Record<string, unknown>>;
+  guard_events?: string[];
+  probe_events?: string[];
+  fanout_events?: string[];
+  stage_timings_ms?: Record<string, number>;
+}
+
 export interface V1QueryData {
   question: string;
   sql: string;
@@ -42,6 +51,7 @@ export interface V1QueryData {
   from_cache: boolean;
   tables_used?: string[];
   fanout_warning?: string | null;
+  trace?: QueryTrace | null;
 }
 
 export interface DatasetInfo {
@@ -95,6 +105,9 @@ export interface GlossaryItem {
   definition: string;
   sql_expr: string;
   updated_at: string;
+  status?: "draft" | "published";
+  synonyms?: string;
+  rule_type?: "metric" | "filter_rule";
 }
 
 export interface WorkspaceSchemaData {
@@ -107,4 +120,149 @@ export interface DatasetImportData {
   group_id: string;
   datasets: DatasetInfo[];
   relations: TableRelation[];
+}
+
+export interface DeleteResult {
+  deleted: boolean;
+  id: string;
+}
+
+export interface VerifiedExampleItem {
+  id: string;
+  question: string;
+  sql_text: string;
+  dataset_ids: string[];
+  status: "draft" | "published";
+  use_count?: number;
+  updated_at: string;
+}
+
+export interface VerifiedExampleInput {
+  question: string;
+  sql_text: string;
+  dataset_ids: string[];
+  status?: "draft" | "published";
+}
+
+export interface DashboardSummary {
+  id: string;
+  name: string;
+  description: string;
+  widget_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DashboardWidget {
+  id: string;
+  dashboard_id: string;
+  title: string;
+  question: string;
+  sql_text: string;
+  dataset_ids: string[];
+  table_names?: string[];
+  chart_hint: string;
+  position: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface DashboardWidgetInput {
+  title: string;
+  question: string;
+  sql_text: string;
+  dataset_ids: string[];
+  chart_hint?: string;
+}
+
+export interface DashboardDetail {
+  id: string;
+  name: string;
+  description: string;
+  widgets: DashboardWidget[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DashboardRefreshWidget {
+  widget_id: string;
+  title: string;
+  sql_text: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  truncated: boolean;
+  chart_hint: string;
+  execution_time: number;
+  error: string | null;
+}
+
+export interface DashboardRefreshResult {
+  dashboard_id: string;
+  name: string;
+  refreshed_at: string;
+  widgets: DashboardRefreshWidget[];
+}
+
+export interface ReportPlanResult {
+  question: string;
+  sub_questions: string[];
+}
+
+export interface ReportArtifact {
+  artifact_id: string;
+  sub_question: string;
+  sql: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  truncated: boolean;
+  chart_hint: string;
+  execution_time: number;
+  tables_used: string[];
+  error: string | null;
+  trace?: QueryTrace | null;
+}
+
+export interface ReportSection {
+  section_id: string;
+  heading: string;
+  summary: string;
+  artifact_ids: string[];
+  key_metrics: Array<Record<string, unknown>>;
+}
+
+export interface EvidenceCheckResult {
+  verified: boolean;
+  total_claims: number;
+  verified_claims: number;
+  unverified_numbers: string[];
+  warnings: string[];
+}
+
+export interface ReportDocument {
+  report_id: string;
+  revision: number;
+  title: string;
+  question: string;
+  dataset_ids: string[];
+  created_at: string;
+  sections: ReportSection[];
+  artifacts: ReportArtifact[];
+  evidence_check: EvidenceCheckResult;
+}
+
+export interface ReportSummary {
+  report_id?: string;
+  id?: string;
+  title: string;
+  question: string;
+  dataset_ids: string[];
+  revision: number;
+  created_at: string;
+}
+
+export interface ReportMarkdownResult {
+  report_id: string;
+  markdown: string;
 }

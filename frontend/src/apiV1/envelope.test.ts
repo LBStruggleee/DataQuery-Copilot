@@ -3,10 +3,25 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   V1ApiError,
+  addDashboardWidgetLive,
   buildQueryBody,
+  createDashboardLive,
+  createExampleLive,
+  createReportLive,
+  deleteDashboardLive,
+  deleteDashboardWidgetLive,
+  deleteExampleLive,
   fetchEnvelope,
+  getDashboardLive,
+  getReportLive,
+  getReportMarkdownLive,
+  listDashboardsLive,
   listDatasetsLive,
+  listExamplesLive,
+  listReportsLive,
   loadWorkspaceMultiOverviewV1Live,
+  planReportLive,
+  refreshDashboardLive,
   saveRelationsLive,
   toQueryResponse,
   uploadDatasetBatchLive,
@@ -249,5 +264,173 @@ describe("api key", () => {
     vi.stubGlobal("fetch", fetchMock);
     await fetchEnvelope("/health");
     expect(fetchMock.mock.calls[0][1].headers["X-API-Key"]).toBe("dqc_test");
+  });
+});
+
+describe("Wave 2 client: trace, examples, dashboards, reports", () => {
+  it("toQueryResponse 保留 trace 证据链字段", () => {
+    const trace = {
+      matched_glossary: [{ term: "GMV", sql_expr: "SUM(amount)" }],
+      matched_examples: [{ question: "总销售额", sql_text: "SELECT SUM(amount) FROM orders" }],
+      guard_events: ["SELECT read-only ok"],
+      probe_events: [],
+      fanout_events: [],
+      stage_timings_ms: { schema: 1.2, llm: 45.6, execute: 3.4 },
+    };
+    const res = toQueryResponse({
+      question: "q",
+      sql: "SELECT 1",
+      columns: ["a"],
+      rows: [{ a: 1 }],
+      row_count: 1,
+      page: 1,
+      page_size: 10,
+      total_pages: 1,
+      truncated: false,
+      chart_hint: "table",
+      execution_time: 0.05,
+      valid: true,
+      retries: 0,
+      from_cache: false,
+      trace,
+    });
+    expect(res.trace).toEqual(trace);
+  });
+
+  it("verified examples CRUD 调用对应端点与方法", async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { id: "ex_1", question: "q", sql_text: "SELECT 1", dataset_ids: ["orders"], status: "published", updated_at: "t" },
+          request_id: "r1",
+        }));
+      }
+      if (init?.method === "DELETE") {
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { deleted: true, id: "ex_1" },
+          request_id: "r2",
+        }));
+      }
+      expect(url).toContain("/api/v1/examples?datasets=orders%2Cd2&status=published");
+      return Promise.resolve(jsonResponse({
+        version: "v1", code: "OK", message: "ok", data: [], request_id: "r3",
+      }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await listExamplesLive(["orders", "d2"], "published");
+    const created = await createExampleLive({ question: "q", sql_text: "SELECT 1", dataset_ids: ["orders"] });
+    expect(created.data.id).toBe("ex_1");
+    const deleted = await deleteExampleLive("ex_1");
+    expect(deleted.data.deleted).toBe(true);
+  });
+
+  it("dashboards CRUD 与确定性 refresh 调用对应端点", async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/refresh")) {
+        expect(init?.method).toBe("POST");
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { dashboard_id: "db_1", name: "周报", refreshed_at: "2026-12-20", widgets: [] },
+          request_id: "rf",
+        }));
+      }
+      if (url.includes("/widgets/w_1")) {
+        expect(init?.method).toBe("DELETE");
+        return Promise.resolve(jsonResponse({ version: "v1", code: "OK", message: "ok", data: { deleted: true, id: "w_1" }, request_id: "dw" }));
+      }
+      if (url.endsWith("/widgets")) {
+        expect(init?.method).toBe("POST");
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { id: "w_1", dashboard_id: "db_1", title: "销售额", question: "q", sql_text: "SELECT 1", dataset_ids: ["orders"], chart_hint: "bar", position: 0 },
+          request_id: "aw",
+        }));
+      }
+      if (url.endsWith("/dashboards/db_1") && init?.method === "DELETE") {
+        return Promise.resolve(jsonResponse({ version: "v1", code: "OK", message: "ok", data: { deleted: true, id: "db_1" }, request_id: "dd" }));
+      }
+      if (url.endsWith("/dashboards/db_1")) {
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { id: "db_1", name: "周报", description: "", widgets: [], created_at: "t", updated_at: "t" },
+          request_id: "gd",
+        }));
+      }
+      if (init?.method === "POST") {
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { id: "db_1", name: "周报", description: "", widgets: [], created_at: "t", updated_at: "t" },
+          request_id: "cd",
+        }));
+      }
+      return Promise.resolve(jsonResponse({ version: "v1", code: "OK", message: "ok", data: [], request_id: "ld" }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await listDashboardsLive();
+    await createDashboardLive("周报");
+    await getDashboardLive("db_1");
+    await addDashboardWidgetLive("db_1", { title: "销售额", question: "q", sql_text: "SELECT 1", dataset_ids: ["orders"], chart_hint: "bar" });
+    const refreshed = await refreshDashboardLive("db_1");
+    expect(refreshed.data.dashboard_id).toBe("db_1");
+    await deleteDashboardWidgetLive("db_1", "w_1");
+    await deleteDashboardLive("db_1");
+  });
+
+  it("reports plan / create / list / get / markdown 契约正确", async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith("/reports/plan")) {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        expect(parsed.datasets).toEqual(["orders", "users"]);
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { question: "复盘营收", sub_questions: ["总营收", "分品类"] },
+          request_id: "rp",
+        }));
+      }
+      if (url.endsWith("/reports/rep_1/markdown")) {
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: { report_id: "rep_1", markdown: "# 报告" },
+          request_id: "rm",
+        }));
+      }
+      if (url.endsWith("/reports/rep_1")) {
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: {
+            report_id: "rep_1", revision: 1, title: "营收复盘", question: "复盘营收",
+            dataset_ids: ["orders"], created_at: "t", sections: [], artifacts: [],
+            evidence_check: { verified: true, total_claims: 1, verified_claims: 1, unverified_numbers: [], warnings: [] },
+          },
+          request_id: "rg",
+        }));
+      }
+      if (init?.method === "POST") {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        expect(parsed.dataset).toBe("orders");
+        expect(parsed.sub_questions).toEqual(["总营收"]);
+        return Promise.resolve(jsonResponse({
+          version: "v1", code: "OK", message: "ok",
+          data: {
+            report_id: "rep_1", revision: 1, title: "营收复盘", question: "复盘营收",
+            dataset_ids: ["orders"], created_at: "t", sections: [], artifacts: [],
+            evidence_check: { verified: true, total_claims: 0, verified_claims: 0, unverified_numbers: [], warnings: [] },
+          },
+          request_id: "rc",
+        }));
+      }
+      return Promise.resolve(jsonResponse({ version: "v1", code: "OK", message: "ok", data: [], request_id: "rl" }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const plan = await planReportLive("复盘营收", ["orders", "users"]);
+    expect(plan.data.sub_questions).toHaveLength(2);
+    const created = await createReportLive({ question: "复盘营收", title: "营收复盘", sub_questions: ["总营收"], datasetIds: ["orders"] });
+    expect(created.data.report_id).toBe("rep_1");
+    await listReportsLive();
+    await getReportLive("rep_1");
+    const md = await getReportMarkdownLive("rep_1");
+    expect(md.data.markdown).toBe("# 报告");
   });
 });

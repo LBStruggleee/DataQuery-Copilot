@@ -1,11 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { BrandMark } from "./components/BrandMark";
+import { DashboardPanel } from "./components/DashboardPanel";
 import { Inspector } from "./components/Inspector";
 import { QueryComposer } from "./components/QueryComposer";
+import { ReportPanel } from "./components/ReportPanel";
 import { ResultsPanel } from "./components/ResultsPanel";
 import { Sidebar } from "./components/Sidebar";
-import { API_KEY_STORAGE_KEY, DEFAULT_PAGE_SIZE, V1ApiError, listDatasetsLive, loadWorkspaceMultiOverviewV1Live, runQueryV1Live, saveRelationsLive, toQueryResponse, uploadDatasetBatchLive, uploadDatasetLive } from "./apiV1/client";
+import {
+  API_KEY_STORAGE_KEY,
+  DEFAULT_PAGE_SIZE,
+  V1ApiError,
+  addDashboardWidgetLive,
+  createDashboardLive,
+  createExampleLive,
+  listDashboardsLive,
+  listDatasetsLive,
+  loadWorkspaceMultiOverviewV1Live,
+  runQueryV1Live,
+  saveRelationsLive,
+  toQueryResponse,
+  uploadDatasetBatchLive,
+  uploadDatasetLive,
+} from "./apiV1/client";
 import { HISTORY_LIMIT, buildHistoryItem, readHistory, readTheme, saveHistory, saveTheme, type HistoryMetrics } from "./history";
 import type { DatasetInfo, TableRelationInput } from "./apiV1/types";
 import { GithubIcon, ThemeIcon } from "./icons";
@@ -27,6 +44,8 @@ const emptyResult: QueryResponse = {
   error: null,
 };
 type ThemeMode = "dark" | "light";
+type WorkspaceView = "query" | "dashboards" | "reports";
+type ToastNotice = { message: string; tone: "info" | "error" };
 
 /** P1-22：概览错误按码给出针对性短标签（连接指示器）。 */
 function apiErrorLabel(code: string | null): string {
@@ -50,6 +69,11 @@ export default function App() {
   const [requestId, setRequestId] = useState<string | null>(null);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>(["orders"]);
+  const [view, setView] = useState<WorkspaceView>("query");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [dashboardRefreshToken, setDashboardRefreshToken] = useState(0);
+  const [toast, setToast] = useState<ToastNotice | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   // P2-53：同一渲染帧内双击防并发（queryStatus 闭包值做不到同步互斥）
   const inflightRef = useRef(false);
   // P2-52：在途查询的 AbortController，切换数据集时取消
@@ -180,6 +204,67 @@ export default function App() {
     saveTheme(theme);
   }, [theme]);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = useCallback((message: string, tone: "info" | "error" = "info") => {
+    setToast({ message, tone });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  const handleSaveExample = useCallback(async (target: QueryResponse) => {
+    if (!target.sql.trim() || actionBusy) return;
+    setActionBusy(true);
+    try {
+      await createExampleLive({
+        question: target.question,
+        sql_text: target.sql,
+        dataset_ids: selectedDatasetIds,
+        status: "published",
+      });
+      showToast("已收藏为标准样例（后续相似提问将优先参考）");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "收藏标准样例失败", "error");
+    } finally {
+      setActionBusy(false);
+    }
+  }, [actionBusy, selectedDatasetIds, showToast]);
+
+  const handlePinToDashboard = useCallback(async (target: QueryResponse) => {
+    if (!target.sql.trim() || actionBusy) return;
+    setActionBusy(true);
+    try {
+      const boards = await listDashboardsLive();
+      let dashboardId = boards.data[0]?.id ?? "";
+      let dashboardName = boards.data[0]?.name ?? "";
+      if (!dashboardId) {
+        const created = await createDashboardLive("默认看板", "从查数工作台钉选的分析卡片");
+        dashboardId = created.data.id;
+        dashboardName = created.data.name;
+      }
+      await addDashboardWidgetLive(dashboardId, {
+        title: target.question.slice(0, 48) || "未命名卡片",
+        question: target.question,
+        sql_text: target.sql,
+        dataset_ids: selectedDatasetIds,
+        chart_hint: target.chart_hint,
+      });
+      setDashboardRefreshToken((token) => token + 1);
+      showToast(`已钉选到看板「${dashboardName}」`);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "钉选到看板失败", "error");
+    } finally {
+      setActionBusy(false);
+    }
+  }, [actionBusy, selectedDatasetIds, showToast]);
+
   function rememberQuery(question: string, status: "success" | "error", metrics?: HistoryMetrics) {
     const item = buildHistoryItem(question, status, metrics);
     setHistory((current) => {
@@ -273,14 +358,80 @@ export default function App() {
         </div>
       </header>
 
-      <div className="workspace">
-        <Sidebar api={api} history={history} onHistorySelect={(item) => void submitQuery(item.question)} onRefresh={() => void refreshOverview()} apiKey={apiKey} onApiKeyChange={changeApiKey} authRequired={authRequired} datasets={datasets} selectedDatasetIds={selectedDatasetIds} onSelectedDatasetsChange={changeSelectedDatasets} onSaveRelations={saveRelations} onUploadFile={(file) => void uploadFile(file)} />
+      <div className={`workspace ${view === "query" ? "" : "workspace--wide"}`}>
+        <Sidebar api={api} history={history} onHistorySelect={(item) => { setView("query"); void submitQuery(item.question); }} onRefresh={() => void refreshOverview()} apiKey={apiKey} onApiKeyChange={changeApiKey} authRequired={authRequired} datasets={datasets} selectedDatasetIds={selectedDatasetIds} onSelectedDatasetsChange={changeSelectedDatasets} onSaveRelations={saveRelations} onUploadFile={(file) => void uploadFile(file)} />
         <main className="main-stage">
-          <QueryComposer question={question} status={queryStatus} phase={phase} live={live} onQuestionChange={setQuestion} onSubmit={() => void submitQuery()} />
-          <ResultsPanel result={result} status={queryStatus} phase={phase} error={queryError} paging={paging} onPageChange={(page) => void submitQuery(question, page)} errorCode={errorCode} />
+          <nav className="workspace-switcher" aria-label="工作区模式">
+            <button
+              type="button"
+              className={view === "query" ? "is-active" : ""}
+              aria-current={view === "query" ? "page" : undefined}
+              onClick={() => setView("query")}
+            >
+              查数工作台
+            </button>
+            <button
+              type="button"
+              className={view === "dashboards" ? "is-active" : ""}
+              aria-current={view === "dashboards" ? "page" : undefined}
+              onClick={() => setView("dashboards")}
+            >
+              看板视图
+            </button>
+            <button
+              type="button"
+              className={view === "reports" ? "is-active" : ""}
+              aria-current={view === "reports" ? "page" : undefined}
+              onClick={() => setView("reports")}
+            >
+              分析报告
+            </button>
+          </nav>
+
+          {view === "query" && (
+            <>
+              <QueryComposer question={question} status={queryStatus} phase={phase} live={live} onQuestionChange={setQuestion} onSubmit={() => void submitQuery()} />
+              <ResultsPanel
+                result={result}
+                status={queryStatus}
+                phase={phase}
+                error={queryError}
+                paging={paging}
+                onPageChange={(page) => void submitQuery(question, page)}
+                errorCode={errorCode}
+                onSaveExample={handleSaveExample}
+                onPinToDashboard={handlePinToDashboard}
+                actionBusy={actionBusy}
+              />
+            </>
+          )}
+          {view === "dashboards" && (
+            <DashboardPanel
+              selectedDatasetIds={selectedDatasetIds}
+              refreshToken={dashboardRefreshToken}
+              onNotify={showToast}
+            />
+          )}
+          {view === "reports" && (
+            <ReportPanel
+              selectedDatasetIds={selectedDatasetIds}
+              onNotify={showToast}
+            />
+          )}
         </main>
-        <Inspector api={api} result={result} status={queryStatus} phase={phase} error={queryError} requestId={requestId} />
+        {view === "query" && (
+          <Inspector api={api} result={result} status={queryStatus} phase={phase} error={queryError} requestId={requestId} />
+        )}
       </div>
+      {toast && (
+        <div
+          className={`preview-notice ${toast.tone === "error" ? "preview-notice--error" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          {toast.message}
+        </div>
+      )}
     </div>
   );
 }

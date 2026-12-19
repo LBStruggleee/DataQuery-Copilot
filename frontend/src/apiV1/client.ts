@@ -2,12 +2,24 @@
 import type { HealthStatus, QualityInfo, QueryResponse, SchemaInfo } from "../types";
 import type {
   ApiEnvelope,
+  DashboardDetail,
+  DashboardRefreshResult,
+  DashboardSummary,
+  DashboardWidget,
+  DashboardWidgetInput,
   DatasetImportData,
   DatasetInfo,
+  DeleteResult,
   ErrorCode,
+  ReportDocument,
+  ReportMarkdownResult,
+  ReportPlanResult,
+  ReportSummary,
   TableRelation,
   TableRelationInput,
   V1QueryData,
+  VerifiedExampleInput,
+  VerifiedExampleItem,
   WorkspaceSchemaData,
   WorkspaceTableSchema,
 } from "./types";
@@ -240,5 +252,169 @@ export function toQueryResponse(data: V1QueryData): QueryResponse {
     error: null,
     tables_used: data.tables_used ?? [],
     fanout_warning: data.fanout_warning ?? null,
+    trace: data.trace ?? null,
   };
+}
+
+function buildDatasetScopePayload(datasetIds?: string[]): { dataset?: string; datasets?: string[] } {
+  const unique = Array.from(new Set((datasetIds ?? []).map((id) => id.trim()).filter(Boolean)));
+  if (unique.length === 1) return { dataset: unique[0] };
+  if (unique.length >= 2) return { datasets: unique.slice(0, 10) };
+  return {};
+}
+
+export async function listExamplesLive(
+  datasetIds?: string[],
+  status?: "draft" | "published",
+  signal?: AbortSignal,
+): Promise<{ data: VerifiedExampleItem[]; requestId: string }> {
+  const params = new URLSearchParams();
+  const unique = Array.from(new Set((datasetIds ?? []).map((id) => id.trim()).filter(Boolean)));
+  if (unique.length > 0) params.set("datasets", unique.join(","));
+  if (status) params.set("status", status);
+  const query = params.toString();
+  return fetchEnvelope<VerifiedExampleItem[]>(`/examples${query ? `?${query}` : ""}`, { signal });
+}
+
+export async function createExampleLive(
+  input: VerifiedExampleInput,
+  signal?: AbortSignal,
+): Promise<{ data: VerifiedExampleItem; requestId: string }> {
+  return fetchEnvelope<VerifiedExampleItem>("/examples", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+    signal,
+  });
+}
+
+export async function deleteExampleLive(
+  exampleId: string,
+  signal?: AbortSignal,
+): Promise<{ data: DeleteResult; requestId: string }> {
+  return fetchEnvelope<DeleteResult>(`/examples/${encodeURIComponent(exampleId)}`, {
+    method: "DELETE",
+    signal,
+  });
+}
+
+export async function listDashboardsLive(
+  signal?: AbortSignal,
+): Promise<{ data: DashboardSummary[]; requestId: string }> {
+  return fetchEnvelope<DashboardSummary[]>("/dashboards", { signal });
+}
+
+export async function createDashboardLive(
+  name: string,
+  description = "",
+  signal?: AbortSignal,
+): Promise<{ data: DashboardDetail; requestId: string }> {
+  return fetchEnvelope<DashboardDetail>("/dashboards", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, description }),
+    signal,
+  });
+}
+
+export async function getDashboardLive(
+  dashboardId: string,
+  signal?: AbortSignal,
+): Promise<{ data: DashboardDetail; requestId: string }> {
+  return fetchEnvelope<DashboardDetail>(`/dashboards/${encodeURIComponent(dashboardId)}`, { signal });
+}
+
+export async function deleteDashboardLive(
+  dashboardId: string,
+  signal?: AbortSignal,
+): Promise<{ data: DeleteResult; requestId: string }> {
+  return fetchEnvelope<DeleteResult>(`/dashboards/${encodeURIComponent(dashboardId)}`, {
+    method: "DELETE",
+    signal,
+  });
+}
+
+export async function addDashboardWidgetLive(
+  dashboardId: string,
+  input: DashboardWidgetInput,
+  signal?: AbortSignal,
+): Promise<{ data: DashboardWidget; requestId: string }> {
+  return fetchEnvelope<DashboardWidget>(`/dashboards/${encodeURIComponent(dashboardId)}/widgets`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+    signal,
+  });
+}
+
+export async function deleteDashboardWidgetLive(
+  dashboardId: string,
+  widgetId: string,
+  signal?: AbortSignal,
+): Promise<{ data: DeleteResult; requestId: string }> {
+  return fetchEnvelope<DeleteResult>(
+    `/dashboards/${encodeURIComponent(dashboardId)}/widgets/${encodeURIComponent(widgetId)}`,
+    { method: "DELETE", signal },
+  );
+}
+
+export async function refreshDashboardLive(
+  dashboardId: string,
+  signal?: AbortSignal,
+): Promise<{ data: DashboardRefreshResult; requestId: string }> {
+  return fetchEnvelope<DashboardRefreshResult>(
+    `/dashboards/${encodeURIComponent(dashboardId)}/refresh`,
+    { method: "POST", signal },
+  );
+}
+
+export async function planReportLive(
+  question: string,
+  datasetIds?: string[],
+  signal?: AbortSignal,
+): Promise<{ data: ReportPlanResult; requestId: string }> {
+  return fetchEnvelope<ReportPlanResult>("/reports/plan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, ...buildDatasetScopePayload(datasetIds) }),
+    signal,
+  });
+}
+
+export async function createReportLive(
+  input: { question: string; title?: string; sub_questions?: string[]; datasetIds?: string[] },
+  signal?: AbortSignal,
+): Promise<{ data: ReportDocument; requestId: string }> {
+  const payload: Record<string, unknown> = {
+    question: input.question,
+    ...buildDatasetScopePayload(input.datasetIds),
+  };
+  if (input.title?.trim()) payload.title = input.title.trim();
+  if (input.sub_questions && input.sub_questions.length > 0) payload.sub_questions = input.sub_questions;
+  return fetchEnvelope<ReportDocument>("/reports", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+export async function listReportsLive(
+  signal?: AbortSignal,
+): Promise<{ data: ReportSummary[]; requestId: string }> {
+  return fetchEnvelope<ReportSummary[]>("/reports", { signal });
+}
+
+export async function getReportLive(
+  reportId: string,
+  signal?: AbortSignal,
+): Promise<{ data: ReportDocument; requestId: string }> {
+  return fetchEnvelope<ReportDocument>(`/reports/${encodeURIComponent(reportId)}`, { signal });
+}
+
+export async function getReportMarkdownLive(
+  reportId: string,
+  signal?: AbortSignal,
+): Promise<{ data: ReportMarkdownResult; requestId: string }> {
+  return fetchEnvelope<ReportMarkdownResult>(`/reports/${encodeURIComponent(reportId)}/markdown`, { signal });
 }

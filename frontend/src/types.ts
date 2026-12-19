@@ -1,4 +1,4 @@
-import type { TableRelation, WorkspaceTableSchema } from "./apiV1/types";
+import type { QueryTrace, TableRelation, WorkspaceTableSchema } from "./apiV1/types";
 
 export type HealthStatus = {
   status: "ok" | "degraded";
@@ -53,6 +53,7 @@ export type QueryResponse = {
   error: string | null;
   tables_used?: string[];
   fanout_warning?: string | null;
+  trace?: QueryTrace | null;
 };
 
 export type QueryPhase = "idle" | "schema" | "generate" | "validate" | "execute" | "complete";
