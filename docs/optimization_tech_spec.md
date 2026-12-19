@@ -1,6 +1,6 @@
 # DataQuery-Copilot 优化技术方案（Engineering Spec）
 
-> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）、Phase 3（OPT-08 ~ OPT-11 全栈多表升级）、**Phase 4（OPT-07 只读 MCP Server）**及 **BIRD 公开基准最终权威验收（§3.6.3）**已全部完成并通过全量验证
+> **状态**：Phase 1（OPT-01 ~ OPT-03）、Phase 2（OPT-04 ~ OPT-06 + §0.4 加固项）、Phase 3（OPT-08 ~ OPT-11 全栈多表升级）、Phase 4（OPT-07 只读 MCP Server）、**BIRD 公开基准最终权威验收（§3.6.3）**，以及 **Phase 5（OPT-12 ~ OPT-14）、Phase 6（OPT-15 ~ OPT-16）、Phase 7（OPT-17 ~ OPT-18）**已全部合入；文档同步后测试收集数为 **420**
 > **受众**：代码实现 Agent 与工程维护者
 > **关联文档**：通俗背景与收益说明见 `docs/optimization_guide.md`；接口基础契约见 `docs/v1_contract_proposal.md`
 > **参考实现**：`NVIDIA/auto-ontology`（`react/run_sql.py`、`react/empty_result.py`、`react/prompts.py`）、`NVIDIA/auto-ontology-eval`
@@ -27,6 +27,9 @@
 | **Phase 3 (P1)** | **OPT-11** React Web 工作台多表勾选、Schema 折叠与关系展示 | ✅ 已完成 | Commit `35407a7`（3B）：`frontend/src/App.tsx`、`Sidebar.tsx`、`Inspector.tsx`、`styles.css`、`apiV1/*`（`vitest` 29 passed + `vite build` 通过） |
 | **Phase 4 (P2)** | **OPT-07** 只读 MCP Server 扩展 | ✅ 已完成 | `mcp_server/__init__.py`、`mcp_server/server.py`（4 个只读工具支持单/多表）、`mcp_server/README.md`、`pyproject.toml`（可选 `mcp` 依赖与 `dataquery-mcp` 入口）、`tests/test_mcp_server.py` |
 | **最终验收（Final Benchmark）** | **BIRD 权威基准评测（单表 + 多表 JOIN 全量）** | ✅ 已完成 | Commit `624f020`：`eval/seed_bird.py`（Dev 1,531 题 / 11 库）、`eval/run_eval.py`（`--scoring bird_ex`）、`tests/test_eval_runner.py`；30 题双臂实测 `43.3% -> 56.7%`（`+13.3pp`，0 退化） |
+| **Phase 5** | **OPT-12 ~ OPT-14** 已验证标准样例、发布态业务词典扩展与查询证据链 `trace` | ✅ 已完成 | Commit `fbaa8a4`（引擎/语义层）：`src/example_store.py`、`src/query_engine.py`、`src/llm_client.py`、`api/datasets.py`、`mcp_server/server.py`、`tests/test_example_store.py`、`tests/test_query_trace.py`、`tests/test_semantic_upgrade.py`；Commit `0dc4de9`（API v1 `/examples`、`QueryDataV1.trace`、`GlossaryItem` 扩展、`tests/test_phase5_6_api.py`）；Commit `66a2178` / `6a1b89c`（前端证据链与标准样例 UI、安全格式化修复） |
+| **Phase 6** | **OPT-15 ~ OPT-16** 保存式看板（零 LLM 刷新）与可追溯报告引擎 | ✅ 已完成 | Commit `680d323`（核心存储与引擎）：`src/dashboard_store.py`、`src/report_engine.py`、`tests/test_dashboard_store.py`、`tests/test_report_engine.py`；Commit `0dc4de9`（API v1 `/dashboards` 与 `/reports` 端点、`tests/test_phase5_6_api.py`）；Commit `66a2178`（前端 `DashboardPanel.tsx` / `ReportPanel.tsx` 与 `wave2.test.tsx`） |
+| **Phase 7** | **OPT-17 ~ OPT-18** 可选 PG/MySQL 只读连接器与样例/报告评测扩展 | ✅ 已完成 | Commit `e610fdd`：`src/connectors.py`、`pyproject.toml`（可选 `postgres` / `mysql` extra）、`eval/datasets/examples_bench.json`、`eval/report_eval.py`、`eval/run_eval.py`、`tests/test_connectors.py`、`tests/test_report_eval.py` |
 
 ### 0.2 当前验证基线与本地测试环境
 

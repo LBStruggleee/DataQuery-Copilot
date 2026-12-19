@@ -13,7 +13,7 @@
 
 ## 核心优化与实测亮点
 
-借鉴 `NVIDIA/auto-ontology` 的核心确定性工程思想并针对本地 SQLite 单轮链路做轻量化落地（已完成 Phase 1 ~ Phase 4 全量优化与双基准实测验证）：
+借鉴 `NVIDIA/auto-ontology` 的核心确定性工程思想并针对本地 SQLite 单轮链路做轻量化落地（已完成 Phase 1 ~ Phase 7 全量工程能力建设与 Phase 1–4 双基准实测验证）：
 
 - **Schema 富上下文 Profiling（OPT-01）**：入库统一清洗与类型推断（带前导零编号保护），自动生成列级空值率、主键/唯一标识、低基数枚举真实样本、数值/日期极值范围，显著减少模型盲猜别名与列名。
 - **`sqlglot` AST 只读安检与幻觉自愈（OPT-02）**：以语法树节点级校验拦截多语句、写/删/锁操作与危险扩展函数；执行前核对物理表/列名并通过 `did you mean` 拼写建议驱动自动修正。
@@ -21,6 +21,9 @@
 - **业务口径词典 Glossary 与不可回答拦截（OPT-04 / OPT-05）**：支持数据集级业务术语与计算公式配置（`GET/PUT /api/v1/datasets/{dataset_id}/glossary`），识别缺失字段/指标的提问返回 `-- UNANSWERABLE:`（HTTP `422`）避免硬编 SQL；修复时间序列折线图与多列图表误判。
 - **全栈多表 JOIN 与扇出防算重（OPT-08 ~ OPT-11）**：支持多 Sheet `.xlsx` 与隔离式只读 `.sqlite`/`.db` 批量导入、显式外键与隐式关联自动推断、多表字段过滤路由、`1:N` / `M:N` JOIN 聚集扇出警告（`fanout_warning`）与 CTE 改写引导，以及 React 工作台 1–10 张表联合勾选与关系维护。
 - **只读 MCP Server（OPT-07）**：暴露 `list_datasets` / `describe_dataset` / `check_answerable` / `ask_dataset` 四个纯只读工具，强制表白名单与 100 行截断，同时兼容官方 `mcp 2.x`（`MCPServer`）与 `mcp 1.x`（`FastMCP`），并已完成真实 `stdio` 子进程与大模型端到端联调。
+- **语义增强与执行证据链（Phase 5，OPT-12 ~ OPT-14）**：支持已验证标准样例（`verified_examples`）管理与 few-shot 检索注入、发布态业务口径词典扩展（`status` / `synonyms` / `rule_type`），以及查询证据追踪 `trace`（含护栏、探针、扇出事件与口径/样例命中记录）。
+- **看板固化与可追溯报告引擎（Phase 6，OPT-15 ~ OPT-16）**：支持将查询 SQL 固定为保存式看板组件并零 LLM 消耗刷新；支持子问题规划、报告生成、数字证据核验（`evidence_check`）与 Markdown 导出，并在 React 工作台提供对应 UI。
+- **外部只读连接器与评测扩展（Phase 7，OPT-17 ~ OPT-18）**：提供可选 PostgreSQL / MySQL 只读连接器（`pip install -e ".[postgres]"` / `".[mysql]"`，保持本地 SQLite 零外部依赖默认），并新增标准样例评测集（`eval/datasets/examples_bench.json`）与报告证据核验评测器（`eval/report_eval.py`）。
 
 ### 实测评测成绩单（`Sage-S2.1-Flash`）
 
@@ -107,7 +110,10 @@ python -m eval.run_eval --mode compare --dataset eval/datasets/orders_bench.json
 | 命令行 | `src/cli.py` | 交互式 + 单次 + 批量查询 |
 | HTTP API | `api/main.py` | 为 Web 前端提供单表/多表查询、多表导入、Glossary 与关系管理接口 |
 | 只读 MCP Server | `mcp_server/server.py` | 暴露 4 个纯只读 MCP 工具，支持单/多表与 100 行截断（兼容 `mcp 1.x` / `2.x`） |
-| 离线评测套件 | `eval/run_eval.py`、`eval/seed_bird.py` | 双臂对比评测（`orders_bench.json`）及官方 BIRD SQLite 基准拉取与 `bird_ex` 评分 |
+| 离线评测套件 | `eval/run_eval.py`、`eval/seed_bird.py`、`eval/report_eval.py` | 双臂对比评测（`orders_bench.json`、`examples_bench.json`）、官方 BIRD 基准 `bird_ex` 评分与报告证据核验评测 |
+| 标准样例与证据链 | `src/example_store.py` | 已验证标准样例持久化、相关性检索注入与查询执行轨迹 `trace` 支撑 |
+| 看板与可追溯报告 | `src/dashboard_store.py`、`src/report_engine.py` | 保存式看板组件与零 LLM 刷新、子问题报告规划、数字证据核验与 Markdown 导出 |
+| 可选外部连接器 | `src/connectors.py` | 可选 PostgreSQL / MySQL 只读连接器（仅按需安装 `postgres` / `mysql` extra） |
 
 ## 技术栈
 
@@ -144,7 +150,11 @@ dataquery-copilot/
 │   ├── relation_inferrer.py# 显式外键与隐式关联发现
 │   ├── fanout_guard.py     # JOIN 扇出统计膨胀防护
 │   ├── llm_client.py       # LLM 封装 + Glossary/多表 Prompt 工程 + SQL 修正
-│   ├── query_engine.py     # 查询引擎（单/多表、缓存、护栏、探针、日志）
+│   ├── query_engine.py     # 查询引擎（单/多表、缓存、护栏、探针、证据链 trace、日志）
+│   ├── example_store.py    # 已验证标准样例存储与 few-shot 检索
+│   ├── dashboard_store.py  # 保存式看板与零 LLM 刷新
+│   ├── report_engine.py    # 可追溯报告引擎（规划、证据核验、Markdown 导出）
+│   ├── connectors.py       # 可选 PostgreSQL / MySQL 只读连接器
 │   ├── visualizer.py       # 可视化输出与时间序列识别
 │   └── cli.py              # 命令行（交互式 + 单次 + 批量）
 ├── mcp_server/
@@ -153,8 +163,10 @@ dataquery-copilot/
 │   └── README.md           # MCP 安装与客户端接入指南
 ├── eval/
 │   ├── datasets/
-│   │   └── orders_bench.json # 36 题 6 分类离线基准评测集
+│   │   ├── orders_bench.json   # 36 题 6 分类离线基准评测集
+│   │   └── examples_bench.json # 标准样例评测集
 │   ├── run_eval.py         # 双臂对比评测运行器（strict / bird_ex 评分）
+│   ├── report_eval.py      # 报告证据核验与样例评测工具
 │   ├── seed_bird.py        # 官方 BIRD Dev SQLite 基准拉取与转换脚本
 │   └── README.md           # 离线评测说明
 ├── scripts/
@@ -172,7 +184,7 @@ dataquery-copilot/
 ├── render.yaml             # Render 前后端 Blueprint
 ├── .github/workflows/      # CI：全量后端测试 / lint / 前端构建 / 密钥清扫
 ├── load/                   # 负载压测脚本（load/soak.py）与说明（load/README.md）
-├── tests/                  # 单元测试（pytest，351 个用例）
+├── tests/                  # 单元测试（pytest，420 个用例）
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_api.py
@@ -222,8 +234,11 @@ dataquery-copilot/
 - [x] Phase 2：Prompt 精简重构、数据集 Glossary 口径词典、不可回答拦截、图表增强与离线评测基准
 - [x] Phase 3：全栈多表升级（多 Sheet Excel / `.sqlite` 导入、关系推断、多表探针、JOIN 扇出防护、多表 API 与工作台）
 - [x] Phase 4：只读 MCP Server 扩展（4 工具 + 兼容 `mcp 1.x / 2.x` + 真实 stdio 协议与大模型端到端联调）
+- [x] Phase 5（OPT-12 ~ OPT-14）：已验证标准样例存储/检索、发布态口径词典扩展与查询证据链 `trace`
+- [x] Phase 6（OPT-15 ~ OPT-16）：保存式看板（零 LLM 刷新）、可追溯报告引擎（证据核验 + Markdown 导出）与前端工作台 UI
+- [x] Phase 7（OPT-17 ~ OPT-18）：可选 PostgreSQL / MySQL 只读连接器与标准样例/报告证据核验评测扩展
 - [x] 权威基准验收：官方 BIRD Dev 公开基准单表 + 多表 JOIN 双臂对照（`+13.3pp`，0 退化）
-- [x] 单元测试（pytest，351 个测试用例）
+- [x] 单元测试（pytest，420 个测试用例）
 
 ## 高级功能
 
@@ -287,7 +302,7 @@ python -m src.cli batch questions.txt --output report.txt
 
 ### 单元测试
 ```bash
-python -m pytest tests/ -v        # 后端测试（351 个用例）
+python -m pytest tests/ -v        # 后端测试（420 个用例）
 cd frontend && npm test           # 前端 vitest 单测
 ```
 
@@ -323,5 +338,5 @@ python -c "import sqlite3; print(sqlite3.connect('/tmp/restored.db').execute('SE
 
 ### CI 检查
 
-GitHub Actions 会执行全量后端测试（`pytest tests/ -q`，351 个用例）、前端 vitest 单测、Playwright e2e 真实链路（经 `scripts/e2e_up.sh` 自动签发测试 Key）、依赖安全审计（pip-audit / npm audit）、非阻塞 ruff lint 与 mypy 类型检查、React 生产构建与密钥清扫，配置文件为 `.github/workflows/ci.yml`。
+GitHub Actions 会执行全量后端测试（`pytest tests/ -q`，420 个用例）、前端 vitest 单测、Playwright e2e 真实链路（经 `scripts/e2e_up.sh` 自动签发测试 Key）、依赖安全审计（pip-audit / npm audit）、非阻塞 ruff lint 与 mypy 类型检查、React 生产构建与密钥清扫，配置文件为 `.github/workflows/ci.yml`。
 依赖更新由 [Dependabot](.github/dependabot.yml) 管理（pip / npm / GitHub Actions，周更）。
