@@ -46,6 +46,52 @@ function formatValue(value: unknown): string {
   return String(value);
 }
 
+export function formatTraceEvent(event: string | Record<string, unknown>): string {
+  if (typeof event === "string") return event;
+  if (!event || typeof event !== "object") return String(event);
+
+  // guard_events: { stage, action, attempt?, problems?: string[] }
+  if ("stage" in event || "action" in event || "problems" in event) {
+    const parts: string[] = [];
+    if (event.stage) parts.push(`[${String(event.stage)}]`);
+    if (event.action) parts.push(String(event.action));
+    if (event.attempt !== undefined && event.attempt !== null) {
+      parts.push(`第 ${String(event.attempt)} 次`);
+    }
+    if (Array.isArray(event.problems) && event.problems.length > 0) {
+      parts.push(`问题: ${event.problems.map(String).join("; ")}`);
+    }
+    if (parts.length > 0) return parts.join(" · ");
+  }
+
+  // probe_events: { triggered: boolean, findings_count: number, feedback: string, outcome: string }
+  if ("triggered" in event || "findings_count" in event || "feedback" in event) {
+    const parts: string[] = [];
+    if (typeof event.triggered === "boolean") parts.push(event.triggered ? "已触发" : "未触发");
+    if (event.findings_count !== undefined && event.findings_count !== null) {
+      parts.push(`发现 ${String(event.findings_count)} 项`);
+    }
+    if (event.outcome) parts.push(`结果: ${String(event.outcome)}`);
+    if (event.feedback) parts.push(String(event.feedback));
+    if (parts.length > 0) return parts.join(" · ");
+  }
+
+  // fanout_events: { warning: string, outcome: string }
+  if ("warning" in event) {
+    const parts: string[] = [];
+    if (event.warning) parts.push(String(event.warning));
+    if (event.outcome) parts.push(`结果: ${String(event.outcome)}`);
+    if (parts.length > 0) return parts.join(" · ");
+  }
+
+  if (event.outcome) return String(event.outcome);
+  try {
+    return JSON.stringify(event);
+  } catch {
+    return String(event);
+  }
+}
+
 function formatTraceEntry(entry: Record<string, unknown>): { title: string; detail: string } {
   const title = String(entry.term ?? entry.question ?? entry.title ?? entry.id ?? "条目");
   const detailParts: string[] = [];
@@ -159,7 +205,7 @@ export function EvidenceTracePanel({ trace }: { trace: QueryTrace }) {
           <div className="trace-group">
             <h4>安全校验事件 ({summary.guardEvents.length})</h4>
             <ul className="trace-list trace-list--compact">
-              {summary.guardEvents.map((event, idx) => <li key={idx}>{event}</li>)}
+              {summary.guardEvents.map((event, idx) => <li key={idx}>{formatTraceEvent(event)}</li>)}
             </ul>
           </div>
         )}
@@ -168,7 +214,7 @@ export function EvidenceTracePanel({ trace }: { trace: QueryTrace }) {
           <div className="trace-group">
             <h4>探测与重试事件 ({summary.probeEvents.length})</h4>
             <ul className="trace-list trace-list--compact">
-              {summary.probeEvents.map((event, idx) => <li key={idx}>{event}</li>)}
+              {summary.probeEvents.map((event, idx) => <li key={idx}>{formatTraceEvent(event)}</li>)}
             </ul>
           </div>
         )}
@@ -177,7 +223,7 @@ export function EvidenceTracePanel({ trace }: { trace: QueryTrace }) {
           <div className="trace-group">
             <h4>扇出检测事件 ({summary.fanoutEvents.length})</h4>
             <ul className="trace-list trace-list--compact trace-list--warn">
-              {summary.fanoutEvents.map((event, idx) => <li key={idx}>{event}</li>)}
+              {summary.fanoutEvents.map((event, idx) => <li key={idx}>{formatTraceEvent(event)}</li>)}
             </ul>
           </div>
         )}

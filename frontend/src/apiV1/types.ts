@@ -28,9 +28,9 @@ export interface ApiEnvelope<T> {
 export interface QueryTrace {
   matched_glossary?: Array<Record<string, unknown>>;
   matched_examples?: Array<Record<string, unknown>>;
-  guard_events?: string[];
-  probe_events?: string[];
-  fanout_events?: string[];
+  guard_events?: Array<string | Record<string, unknown>>;
+  probe_events?: Array<string | Record<string, unknown>>;
+  fanout_events?: Array<string | Record<string, unknown>>;
   stage_timings_ms?: Record<string, number>;
 }
 

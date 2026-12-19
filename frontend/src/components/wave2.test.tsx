@@ -5,7 +5,7 @@ import type { DashboardWidget, ReportDocument } from "../apiV1/types";
 import type { QueryResponse } from "../types";
 import { DashboardPanel, DashboardWidgetCard } from "./DashboardPanel";
 import { ReportDocumentView, ReportPanel } from "./ReportPanel";
-import { ResultsPanel, summarizeTrace } from "./ResultsPanel";
+import { EvidenceTracePanel, ResultsPanel, formatTraceEvent, summarizeTrace } from "./ResultsPanel";
 
 const sampleResult: QueryResponse = {
   question: "各品类销售额",
@@ -62,6 +62,37 @@ describe("ResultsPanel trace & actions", () => {
     expect(html).toContain("销售额");
     expect(html).toContain("按品类汇总销售额");
     expect(html).toContain("check_read_query passed");
+  });
+
+  it("EvidenceTracePanel 安全渲染后端字典形状的 guard/probe/fanout 事件", () => {
+    const html = renderToStaticMarkup(
+      <EvidenceTracePanel
+        trace={{
+          guard_events: [
+            { stage: "sql_guard", action: "rewrite", attempt: 1, problems: ["missing limit"] },
+          ],
+          probe_events: [
+            { triggered: true, findings_count: 2, feedback: "空值比例过高", outcome: "retried" },
+          ],
+          fanout_events: [
+            { warning: "1:N JOIN 可能放大聚合结果", outcome: "warned" },
+          ],
+          stage_timings_ms: { guard: 1.2, probe: 5.8 },
+        }}
+      />,
+    );
+    expect(html).toContain("[sql_guard]");
+    expect(html).toContain("rewrite");
+    expect(html).toContain("missing limit");
+    expect(html).toContain("已触发");
+    expect(html).toContain("发现 2 项");
+    expect(html).toContain("空值比例过高");
+    expect(html).toContain("retried");
+    expect(html).toContain("1:N JOIN 可能放大聚合结果");
+    expect(html).toContain("warned");
+    expect(html).not.toContain("[object Object]");
+    expect(formatTraceEvent("plain text")).toBe("plain text");
+    expect(formatTraceEvent({ custom: 123 })).toBe('{"custom":123}');
   });
 
   it("无 trace 时不渲染可信证据链面板", () => {
