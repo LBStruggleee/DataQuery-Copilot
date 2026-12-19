@@ -2,6 +2,7 @@
 
 import os
 import re
+import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -11,15 +12,25 @@ import pandas as pd
 
 from src.data_cleaner import DataCleaner
 from src.data_loader import DataLoader
+from src.llm_client import LLMClient
 from src.query_engine import QueryEngine
 from src.relation_inferrer import infer_table_relations
+from src.report_engine import (
+    execute_report_plan,
+    plan_report_subquestions,
+    save_report,
+    synthesize_report,
+)
 from src.visualizer import Visualizer
 
 from .datasets import (
     get_dataset_profile,
+    get_examples_text_for_tables,
     get_glossary_text_for_table,
     get_glossary_text_for_tables,
+    get_published_glossary_items_for_tables,
     get_relations_for_tables,
+    increment_example_use_count,
     list_datasets,
     list_glossary,
     list_relations,
@@ -70,6 +81,42 @@ class DataQueryService:
         except Exception:
             return False
 
+    @staticmethod
+    def _resolve_dataset_id_for_table(db_path: str, table_name: str) -> str:
+        """零建库安全地由物理表名反查数据集 ID（用于词典与样例匹配）。"""
+        if table_name == "orders" or not Path(db_path).is_file():
+            return "orders" if table_name == "orders" else table_name
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "datasets" not in tables:
+                return table_name
+            row = conn.execute(
+                "SELECT id FROM datasets WHERE table_name = ? ORDER BY created_at DESC LIMIT 1",
+                (table_name,),
+            ).fetchone()
+            return str(row[0]) if row else table_name
+        except sqlite3.Error:
+            return table_name
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _build_optional_llm_client() -> LLMClient | None:
+        """仅在已配置真实 API Key 时构造 LLMClient，否则返回 None 走确定性回退。"""
+        api_key = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
+        if not api_key or api_key == "your_api_key_here":
+            return None
+        try:
+            return LLMClient()
+        except Exception:
+            return None
+
     def query_page(
         self,
         question: str,
@@ -82,19 +129,32 @@ class DataQueryService:
         dataset_ids: list[str] | None = None,
     ) -> dict:
         """v1 分页查询：失败抛 APIError，超限截断（兼容单表与多表联查）。"""
+        examples_enabled = os.getenv("DQC_EXAMPLES_ENABLED", "1") != "0"
+        matched_examples: list[dict[str, Any]] = []
+        matched_glossary: list[dict[str, Any]] = []
+        examples_text = ""
+
         if table_names is not None and len(table_names) > 1:
             pairs = (
                 list(zip(dataset_ids, table_names))
                 if dataset_ids and len(dataset_ids) == len(table_names)
                 else [(tbl, tbl) for tbl in table_names]
             )
+            scope_ds_ids = [p[0] for p in pairs]
             profiles_map: dict[str, dict[str, Any]] = {}
             for tbl in table_names:
                 prof = get_dataset_profile(self.db_path, tbl)
                 if prof is not None:
                     profiles_map[tbl] = prof
             glossary_text = get_glossary_text_for_tables(self.db_path, pairs) if dataset_ids else ""
+            matched_glossary = (
+                get_published_glossary_items_for_tables(self.db_path, pairs) if dataset_ids else []
+            )
             relations = get_relations_for_tables(self.db_path, pairs) if dataset_ids else []
+            if examples_enabled:
+                examples_text, matched_examples = get_examples_text_for_tables(
+                    self.db_path, question, scope_ds_ids
+                )
             engine_kwargs: dict[str, Any] = {
                 "db_path": self.db_path,
                 "table_name": table_names[0],
@@ -102,24 +162,48 @@ class DataQueryService:
                 "enable_cache": False,
                 "enable_log": False,  # P2-34：API 路径不把用户问题/生成的 SQL 明文写入 logs/query_log.jsonl
                 "table_profiles": profiles_map,
+                "enable_examples": examples_enabled,
             }
             if relations:
                 engine_kwargs["relations"] = relations
             if glossary_text:
                 engine_kwargs["glossary_text"] = glossary_text
+            if matched_glossary:
+                engine_kwargs["matched_glossary"] = matched_glossary
+            if examples_enabled and examples_text:
+                engine_kwargs["examples_text"] = examples_text
+                engine_kwargs["matched_examples"] = matched_examples
         else:
             table = (table_names[0] if table_names else None) or table_name or self.table_name
+            single_ds_id = (
+                dataset_ids[0]
+                if dataset_ids
+                else self._resolve_dataset_id_for_table(self.db_path, table)
+            )
             cached_profile = get_dataset_profile(self.db_path, table)
             glossary_text = get_glossary_text_for_table(self.db_path, table)
+            matched_glossary = get_published_glossary_items_for_tables(
+                self.db_path, [(single_ds_id, table)]
+            )
+            if examples_enabled:
+                examples_text, matched_examples = get_examples_text_for_tables(
+                    self.db_path, question, [single_ds_id]
+                )
             engine_kwargs = {
                 "db_path": self.db_path,
                 "table_name": table,
                 "enable_cache": False,
                 "enable_log": False,  # P2-34：API 路径不把用户问题/生成的 SQL 明文写入 logs/query_log.jsonl
                 "table_profile": cached_profile,
+                "enable_examples": examples_enabled,
             }
             if glossary_text:
                 engine_kwargs["glossary_text"] = glossary_text
+            if matched_glossary:
+                engine_kwargs["matched_glossary"] = matched_glossary
+            if examples_enabled and examples_text:
+                engine_kwargs["examples_text"] = examples_text
+                engine_kwargs["matched_examples"] = matched_examples
 
         with QueryEngine(**engine_kwargs) as engine:
             result = engine.ask(question, clean_result=clean_result, max_retries=max_retries)
@@ -127,6 +211,11 @@ class DataQueryService:
         if result["error"]:
             # P2-26：优先按 engine result 的结构化 error_code 映射，字符串匹配仅作旧结果回退
             raise self._map_engine_error(result.get("error_code"), result["error"])
+
+        if examples_enabled and matched_examples:
+            matched_ids = [str(ex.get("id") or "") for ex in matched_examples if ex.get("id")]
+            if matched_ids:
+                increment_example_use_count(self.db_path, matched_ids)
 
         df = result["data"]
         total = len(df) if df is not None else 0
@@ -154,7 +243,99 @@ class DataQueryService:
             "from_cache": result["from_cache"],
             "tables_used": result.get("tables_used") or [],
             "fanout_warning": result.get("fanout_warning"),
+            "trace": result.get("trace"),
         }
+
+    def _build_schema_text_for_pairs(self, pairs: list[tuple[str, str]]) -> str:
+        """零异常安全构建报告规划所需的表结构摘要文本。"""
+        if not pairs or not Path(self.db_path).is_file():
+            return ""
+        table_names = [tbl for _, tbl in pairs]
+        try:
+            with DataLoader(self.db_path) as loader:
+                if len(table_names) == 1:
+                    prof = get_dataset_profile(self.db_path, table_names[0])
+                    return loader.get_schema_text(table_names[0], profile=prof)
+                profiles_map: dict[str, dict[str, Any]] = {}
+                for tbl in table_names:
+                    prof = get_dataset_profile(self.db_path, tbl)
+                    if prof is not None:
+                        profiles_map[tbl] = prof
+                relations = get_relations_for_tables(self.db_path, pairs)
+                return loader.get_multi_table_schema_text(
+                    table_names,
+                    profiles=profiles_map or None,
+                    relations=relations or None,
+                )
+        except Exception:
+            return ""
+
+    def plan_report(self, question: str, pairs: list[tuple[str, str]]) -> list[str]:
+        """规划分析报告子问题（优先 LLM，缺失密钥或失败自动回退确定性拆解）。"""
+        schema_text = self._build_schema_text_for_pairs(pairs)
+        llm_client = self._build_optional_llm_client()
+        return plan_report_subquestions(question, schema_text, llm_client=llm_client)
+
+    def generate_report(
+        self,
+        question: str,
+        pairs: list[tuple[str, str]],
+        title: str | None = None,
+        sub_questions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """执行可追溯报告生成流程：规划 → 取证 → 综合 → 核验 → 持久化。"""
+        dataset_ids = [ds_id for ds_id, _ in pairs]
+        table_names = [tbl for _, tbl in pairs]
+        cleaned_steps = [s.strip() for s in (sub_questions or []) if str(s).strip()]
+        if not cleaned_steps:
+            cleaned_steps = self.plan_report(question, pairs)
+
+        examples_enabled = os.getenv("DQC_EXAMPLES_ENABLED", "1") != "0"
+        glossary_text = (
+            get_glossary_text_for_tables(self.db_path, pairs)
+            if len(pairs) > 1
+            else get_glossary_text_for_table(self.db_path, table_names[0])
+        )
+        matched_glossary = get_published_glossary_items_for_tables(self.db_path, pairs)
+        relations = get_relations_for_tables(self.db_path, pairs) if len(pairs) > 1 else []
+        profiles_map: dict[str, dict[str, Any]] = {}
+        for tbl in table_names:
+            prof = get_dataset_profile(self.db_path, tbl)
+            if prof is not None:
+                profiles_map[tbl] = prof
+
+        def _engine_factory() -> QueryEngine:
+            engine_kwargs: dict[str, Any] = {
+                "db_path": self.db_path,
+                "table_name": table_names[0],
+                "enable_cache": False,
+                "enable_log": False,
+                "enable_examples": examples_enabled,
+            }
+            if len(table_names) > 1:
+                engine_kwargs["table_names"] = table_names
+                engine_kwargs["table_profiles"] = profiles_map
+                if relations:
+                    engine_kwargs["relations"] = relations
+            elif table_names[0] in profiles_map:
+                engine_kwargs["table_profile"] = profiles_map[table_names[0]]
+            if glossary_text:
+                engine_kwargs["glossary_text"] = glossary_text
+            if matched_glossary:
+                engine_kwargs["matched_glossary"] = matched_glossary
+            return QueryEngine(**engine_kwargs)
+
+        artifacts = execute_report_plan(cleaned_steps, _engine_factory, max_rows=V1_MAX_ROWS)
+        llm_client = self._build_optional_llm_client()
+        document = synthesize_report(
+            question=question,
+            dataset_ids=dataset_ids,
+            artifacts=artifacts,
+            llm_client=llm_client,
+            title=title,
+        )
+        save_report(self.db_path, document)
+        return document.to_dict()
 
     def workspace_schema(self, dataset_table_pairs: list[tuple[str, str]]) -> dict[str, Any]:
         """汇总多表 Schema（含唯一性/空列标记）、表间关联关系与术语词典。"""

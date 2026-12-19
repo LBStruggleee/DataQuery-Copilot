@@ -90,12 +90,16 @@ class QueryDataV1(BaseModel):
     from_cache: bool
     tables_used: list[str] = Field(default_factory=list)
     fanout_warning: str | None = None
+    trace: dict[str, Any] | None = None
 
 
 class GlossaryItemInput(BaseModel):
     term: str
     definition: str
     sql_expr: str = ""
+    status: Literal["draft", "published"] = "published"
+    synonyms: str = ""
+    rule_type: Literal["metric", "filter_rule"] = "metric"
 
 
 class GlossaryUpdateRequest(BaseModel):
@@ -109,6 +113,9 @@ class GlossaryItem(BaseModel):
     definition: str
     sql_expr: str
     updated_at: str
+    status: Literal["draft", "published"] = "published"
+    synonyms: str = ""
+    rule_type: Literal["metric", "filter_rule"] = "metric"
 
 
 class TableRelationInput(BaseModel):
@@ -161,3 +168,170 @@ class DatasetImportResult(BaseModel):
     group_id: str
     datasets: list[DatasetInfo]
     relations: list[TableRelationItem]
+
+
+class DeleteResult(BaseModel):
+    deleted: bool
+    id: str
+
+
+class VerifiedExampleCreateRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=300)
+    sql_text: str = Field(min_length=1, max_length=4000)
+    dataset_ids: list[str] = Field(min_length=1, max_length=10)
+    status: Literal["draft", "published"] = "published"
+
+
+class VerifiedExampleItem(BaseModel):
+    id: str
+    question: str
+    sql_text: str
+    dataset_ids: list[str]
+    status: Literal["draft", "published"] = "published"
+    use_count: int = 0
+    updated_at: str
+
+
+class DashboardCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+
+
+class DashboardSummary(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    created_at: str
+    updated_at: str
+    widget_count: int = 0
+
+
+class DashboardWidget(BaseModel):
+    id: str
+    dashboard_id: str
+    title: str
+    question: str
+    sql_text: str
+    dataset_ids: list[str]
+    table_names: list[str]
+    chart_hint: str = "table"
+    position: int = 0
+    created_at: str
+    updated_at: str
+
+
+class DashboardDetail(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    created_at: str
+    updated_at: str
+    widget_count: int = 0
+    widgets: list[DashboardWidget] = Field(default_factory=list)
+
+
+class DashboardWidgetCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    question: str = Field(default="", max_length=500)
+    sql_text: str = Field(min_length=1, max_length=4000)
+    dataset_ids: list[str] = Field(min_length=1, max_length=10)
+    chart_hint: str = "table"
+
+
+class DashboardWidgetRefreshResult(BaseModel):
+    widget_id: str
+    title: str
+    sql_text: str
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    truncated: bool = False
+    chart_hint: str = "table"
+    execution_time: float = 0.0
+    error: str | None = None
+
+
+class DashboardRefreshResult(BaseModel):
+    dashboard_id: str
+    name: str
+    refreshed_at: str
+    widgets: list[DashboardWidgetRefreshResult] = Field(default_factory=list)
+
+
+class ReportPlanRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    datasets: list[str] | None = Field(default=None, max_length=10)
+    dataset: str | None = None
+
+
+class ReportPlanResponse(BaseModel):
+    question: str
+    sub_questions: list[str]
+
+
+class ReportCreateRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    title: str | None = Field(default=None, max_length=120)
+    sub_questions: list[str] | None = Field(default=None, max_length=5)
+    datasets: list[str] | None = Field(default=None, max_length=10)
+    dataset: str | None = None
+
+
+class ReportArtifactItem(BaseModel):
+    artifact_id: str
+    sub_question: str
+    sql: str = ""
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    truncated: bool = False
+    chart_hint: str = "table"
+    execution_time: float = 0.0
+    tables_used: list[str] = Field(default_factory=list)
+    error: str | None = None
+    trace: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReportSectionItem(BaseModel):
+    section_id: str
+    heading: str
+    summary: str
+    artifact_ids: list[str] = Field(default_factory=list)
+    key_metrics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EvidenceCheckItem(BaseModel):
+    verified: bool = True
+    total_claims: int = 0
+    verified_claims: int = 0
+    unverified_numbers: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ReportDocumentModel(BaseModel):
+    report_id: str
+    revision: int = 1
+    title: str = ""
+    question: str = ""
+    dataset_ids: list[str] = Field(default_factory=list)
+    created_at: str = ""
+    sections: list[ReportSectionItem] = Field(default_factory=list)
+    artifacts: list[ReportArtifactItem] = Field(default_factory=list)
+    evidence_check: EvidenceCheckItem = Field(default_factory=EvidenceCheckItem)
+
+
+class ReportSummaryItem(BaseModel):
+    id: str
+    title: str
+    question: str
+    dataset_ids: list[str] = Field(default_factory=list)
+    revision: int = 1
+    created_at: str = ""
+    verified: bool = True
+    section_count: int = 0
+    artifact_count: int = 0
+
+
+class ReportMarkdownData(BaseModel):
+    report_id: str
+    markdown: str

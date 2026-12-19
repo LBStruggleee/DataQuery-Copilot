@@ -14,6 +14,24 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from src.dashboard_store import (
+    add_widget,
+    create_dashboard,
+    delete_dashboard,
+    delete_widget,
+    get_dashboard,
+    init_dashboard_tables,
+    list_dashboards,
+    refresh_dashboard,
+)
+from src.report_engine import (
+    get_report,
+    init_report_tables,
+    list_reports,
+    render_report_markdown,
+)
+from src.sql_guard import check_read_query
+
 from .auth import (
     charge_quota,
     ensure_quota_available,
@@ -22,8 +40,11 @@ from .auth import (
 )
 from .datasets import (
     MAX_UPLOAD_BYTES,
+    create_example,
+    delete_example,
     init_dataset_tables,
     list_datasets,
+    list_examples,
     list_glossary,
     list_relations,
     register_batch_import,
@@ -39,8 +60,15 @@ from .logjson import JsonFormatter
 from .metrics import MetricsMiddleware, record_query, snapshot
 from .models import (
     ApiEnvelope,
+    DashboardCreateRequest,
+    DashboardDetail,
+    DashboardRefreshResult,
+    DashboardSummary,
+    DashboardWidget,
+    DashboardWidgetCreateRequest,
     DatasetImportResult,
     DatasetInfo,
+    DeleteResult,
     GlossaryItem,
     GlossaryUpdateRequest,
     HealthResponse,
@@ -49,8 +77,16 @@ from .models import (
     QueryDataV1,
     QueryRequestV1,
     RelationsUpdateRequest,
+    ReportCreateRequest,
+    ReportDocumentModel,
+    ReportMarkdownData,
+    ReportPlanRequest,
+    ReportPlanResponse,
+    ReportSummaryItem,
     SchemaResponse,
     TableRelationItem,
+    VerifiedExampleCreateRequest,
+    VerifiedExampleItem,
     WorkspaceSchemaData,
 )
 from .request_context import RequestContextMiddleware, get_request_id
@@ -112,9 +148,11 @@ def ensure_database(db_path: str, seed_path: str = SEED_DB_PATH) -> bool:
 async def _lifespan(application: FastAPI):
     db_path = os.getenv("DB_PATH", "data/query.db")
     ensure_database(db_path, seed_path=SEED_DB_PATH)
-    # P1-06：鉴权/数据集表在启动期初始化一次，请求路径不再执行 DDL
+    # P1-06：鉴权/数据集/看板/报告表在启动期初始化一次，请求路径不再执行 DDL
     init_auth_tables(db_path)
     init_dataset_tables(db_path)
+    init_dashboard_tables(db_path)
+    init_report_tables(db_path)
     yield
 
 
@@ -195,7 +233,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
     application.add_middleware(MetricsMiddleware)
@@ -622,6 +660,460 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 status_code=500,
                 content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "保存表间关联失败"), None, request_id),
+            )
+
+    # ── Phase 5 (OPT-12): Verified Examples ──────────────────────────
+
+    @application.get("/api/v1/examples", response_model=ApiEnvelope[list[VerifiedExampleItem]])
+    def list_examples_v1(
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+        datasets: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+    ):
+        request_id = get_request_id(request)
+        try:
+            ds_ids = [s.strip() for s in datasets.split(",") if s.strip()] if datasets else None
+            items = list_examples(service.db_path, dataset_ids=ds_ids, status=status)
+            return _envelope("OK", "ok", items, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 list examples failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取标准样例失败"), None, request_id),
+            )
+
+    @application.post("/api/v1/examples", response_model=ApiEnvelope[VerifiedExampleItem])
+    def create_example_v1(
+        payload: VerifiedExampleCreateRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            item = create_example(
+                service.db_path,
+                question=payload.question,
+                sql_text=payload.sql_text,
+                dataset_ids=payload.dataset_ids,
+                status=payload.status,
+            )
+            return _envelope("OK", "ok", item, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except Exception:
+            logger.exception("v1 create example failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "保存标准样例失败"), None, request_id),
+            )
+
+    @application.delete("/api/v1/examples/{example_id}", response_model=ApiEnvelope[DeleteResult])
+    def delete_example_v1(
+        example_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            deleted = delete_example(service.db_path, example_id)
+            return _envelope("OK", "ok", {"deleted": deleted, "id": example_id}, request_id)
+        except Exception:
+            logger.exception("v1 delete example failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "删除标准样例失败"), None, request_id),
+            )
+
+    # ── Phase 6 (OPT-15): Saved Dashboards & Zero-LLM Refresh ────────
+
+    @application.get("/api/v1/dashboards", response_model=ApiEnvelope[list[DashboardSummary]])
+    def list_dashboards_v1(
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            return _envelope("OK", "ok", list_dashboards(service.db_path), request_id)
+        except Exception:
+            logger.exception("v1 list dashboards failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取看板列表失败"), None, request_id),
+            )
+
+    @application.post("/api/v1/dashboards", response_model=ApiEnvelope[DashboardDetail])
+    def create_dashboard_v1(
+        payload: DashboardCreateRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            detail = create_dashboard(service.db_path, payload.name, payload.description)
+            return _envelope("OK", "ok", detail, request_id)
+        except ValueError as error:
+            return JSONResponse(
+                status_code=422,
+                content=_envelope("INVALID_QUESTION", str(error), None, request_id),
+            )
+        except Exception:
+            logger.exception("v1 create dashboard failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "创建看板失败"), None, request_id),
+            )
+
+    @application.get("/api/v1/dashboards/{dashboard_id}", response_model=ApiEnvelope[DashboardDetail])
+    def get_dashboard_v1(
+        dashboard_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            detail = get_dashboard(service.db_path, dashboard_id)
+            if detail is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_envelope("TABLE_NOT_FOUND", f"看板不存在：{dashboard_id}", None, request_id),
+                )
+            return _envelope("OK", "ok", detail, request_id)
+        except Exception:
+            logger.exception("v1 get dashboard failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取看板详情失败"), None, request_id),
+            )
+
+    @application.delete("/api/v1/dashboards/{dashboard_id}", response_model=ApiEnvelope[DeleteResult])
+    def delete_dashboard_v1(
+        dashboard_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            deleted = delete_dashboard(service.db_path, dashboard_id)
+            return _envelope("OK", "ok", {"deleted": deleted, "id": dashboard_id}, request_id)
+        except Exception:
+            logger.exception("v1 delete dashboard failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "删除看板失败"), None, request_id),
+            )
+
+    @application.post(
+        "/api/v1/dashboards/{dashboard_id}/widgets",
+        response_model=ApiEnvelope[DashboardWidget],
+    )
+    def add_dashboard_widget_v1(
+        dashboard_id: str,
+        payload: DashboardWidgetCreateRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            if get_dashboard(service.db_path, dashboard_id) is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_envelope("TABLE_NOT_FOUND", f"看板不存在：{dashboard_id}", None, request_id),
+                )
+            guard = check_read_query(payload.sql_text)
+            if not guard.valid:
+                logger.warning(
+                    "v1 add widget sql rejected",
+                    extra={"request_id": request_id, "code": "SQL_REJECTED", "detail": "; ".join(guard.problems)},
+                )
+                return JSONResponse(
+                    status_code=422,
+                    content=_envelope("SQL_REJECTED", _public_message("SQL_REJECTED", "SQL 安全校验未通过"), None, request_id),
+                )
+            pairs = resolve_tables(service.db_path, payload.dataset_ids)
+            widget = add_widget(
+                service.db_path,
+                dashboard_id=dashboard_id,
+                title=payload.title,
+                question=payload.question,
+                sql_text=payload.sql_text,
+                dataset_ids=[p[0] for p in pairs],
+                table_names=[p[1] for p in pairs],
+                chart_hint=payload.chart_hint,
+            )
+            return _envelope("OK", "ok", widget, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except ValueError as error:
+            msg = str(error)
+            if "看板不存在" in msg:
+                return JSONResponse(
+                    status_code=404,
+                    content=_envelope("TABLE_NOT_FOUND", msg, None, request_id),
+                )
+            if "SQL" in msg:
+                return JSONResponse(
+                    status_code=422,
+                    content=_envelope("SQL_REJECTED", _public_message("SQL_REJECTED", msg), None, request_id),
+                )
+            return JSONResponse(
+                status_code=422,
+                content=_envelope("INVALID_QUESTION", msg, None, request_id),
+            )
+        except Exception:
+            logger.exception("v1 add dashboard widget failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "添加看板组件失败"), None, request_id),
+            )
+
+    @application.delete(
+        "/api/v1/dashboards/{dashboard_id}/widgets/{widget_id}",
+        response_model=ApiEnvelope[DeleteResult],
+    )
+    def delete_dashboard_widget_v1(
+        dashboard_id: str,
+        widget_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            deleted = delete_widget(service.db_path, dashboard_id, widget_id)
+            return _envelope("OK", "ok", {"deleted": deleted, "id": widget_id}, request_id)
+        except Exception:
+            logger.exception("v1 delete dashboard widget failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "删除看板组件失败"), None, request_id),
+            )
+
+    @application.post(
+        "/api/v1/dashboards/{dashboard_id}/refresh",
+        response_model=ApiEnvelope[DashboardRefreshResult],
+    )
+    def refresh_dashboard_v1(
+        dashboard_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            refreshed = refresh_dashboard(service.db_path, dashboard_id)
+            if refreshed is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_envelope("TABLE_NOT_FOUND", f"看板不存在：{dashboard_id}", None, request_id),
+                )
+            return _envelope("OK", "ok", refreshed, request_id)
+        except Exception:
+            logger.exception("v1 refresh dashboard failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "刷新看板失败"), None, request_id),
+            )
+
+    # ── Phase 6 (OPT-16): Traceable Evidence-Verified Reports ────────
+
+    @application.post("/api/v1/reports/plan", response_model=ApiEnvelope[ReportPlanResponse])
+    def plan_report_v1(
+        payload: ReportPlanRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        key_hash: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        question = payload.question.strip()
+        if not question:
+            return JSONResponse(
+                status_code=422,
+                content=_envelope("INVALID_QUESTION", "问题不能为空", None, request_id),
+            )
+        try:
+            pairs = resolve_tables(service.db_path, payload.datasets, single_dataset=payload.dataset)
+            ensure_quota_available(service.db_path, key_hash)
+            sub_questions = service.plan_report(question, pairs)
+            charge_quota(service.db_path, key_hash)
+            return _envelope(
+                "OK",
+                "ok",
+                {"question": question, "sub_questions": sub_questions},
+                request_id,
+            )
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except ValueError as error:
+            return JSONResponse(
+                status_code=422,
+                content=_envelope("INVALID_QUESTION", str(error), None, request_id),
+            )
+        except Exception:
+            logger.exception("v1 plan report failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "报告规划失败"), None, request_id),
+            )
+
+    @application.post("/api/v1/reports", response_model=ApiEnvelope[ReportDocumentModel])
+    def create_report_v1(
+        payload: ReportCreateRequest,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        key_hash: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        question = payload.question.strip()
+        if not question:
+            return JSONResponse(
+                status_code=422,
+                content=_envelope("INVALID_QUESTION", "问题不能为空", None, request_id),
+            )
+        try:
+            pairs = resolve_tables(service.db_path, payload.datasets, single_dataset=payload.dataset)
+            ensure_quota_available(service.db_path, key_hash)
+            doc = service.generate_report(
+                question=question,
+                pairs=pairs,
+                title=payload.title,
+                sub_questions=payload.sub_questions,
+            )
+            charge_quota(service.db_path, key_hash)
+            return _envelope("OK", "ok", doc, request_id)
+        except APIError as error:
+            return JSONResponse(
+                status_code=error.status,
+                content=_envelope(
+                    error.code.value,
+                    _public_message(error.code.value, error.message),
+                    None,
+                    request_id,
+                ),
+            )
+        except ValueError as error:
+            return JSONResponse(
+                status_code=422,
+                content=_envelope("INVALID_QUESTION", str(error), None, request_id),
+            )
+        except Exception:
+            logger.exception("v1 create report failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "生成报告失败"), None, request_id),
+            )
+
+    @application.get("/api/v1/reports", response_model=ApiEnvelope[list[ReportSummaryItem]])
+    def list_reports_v1(
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+        limit: int = Query(default=20, ge=1, le=100),
+    ):
+        request_id = get_request_id(request)
+        try:
+            return _envelope("OK", "ok", list_reports(service.db_path, limit=limit), request_id)
+        except Exception:
+            logger.exception("v1 list reports failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取报告列表失败"), None, request_id),
+            )
+
+    @application.get("/api/v1/reports/{report_id}", response_model=ApiEnvelope[ReportDocumentModel])
+    def get_report_v1(
+        report_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            doc = get_report(service.db_path, report_id)
+            if doc is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_envelope("TABLE_NOT_FOUND", f"报告不存在：{report_id}", None, request_id),
+                )
+            return _envelope("OK", "ok", doc.to_dict(), request_id)
+        except Exception:
+            logger.exception("v1 get report failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "获取报告详情失败"), None, request_id),
+            )
+
+    @application.get(
+        "/api/v1/reports/{report_id}/markdown",
+        response_model=ApiEnvelope[ReportMarkdownData],
+    )
+    def get_report_markdown_v1(
+        report_id: str,
+        request: Request,
+        service: DataQueryService = Depends(get_query_service),
+        _key: str = Depends(require_api_key),
+    ):
+        request_id = get_request_id(request)
+        try:
+            doc = get_report(service.db_path, report_id)
+            if doc is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_envelope("TABLE_NOT_FOUND", f"报告不存在：{report_id}", None, request_id),
+                )
+            return _envelope(
+                "OK",
+                "ok",
+                {"report_id": doc.report_id, "markdown": render_report_markdown(doc)},
+                request_id,
+            )
+        except Exception:
+            logger.exception("v1 get report markdown failed", extra={"request_id": request_id, "code": "QUERY_FAILED"})
+            return JSONResponse(
+                status_code=500,
+                content=_envelope("QUERY_FAILED", _public_message("QUERY_FAILED", "导出报告 Markdown 失败"), None, request_id),
             )
 
     return application

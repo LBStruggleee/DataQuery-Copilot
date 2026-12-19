@@ -15,7 +15,18 @@ from typing import Any, Optional, Union
 
 import pandas as pd
 
-_SYSTEM_TABLES = frozenset({"api_keys", "datasets", "dataset_glossary", "dataset_relations"})
+_SYSTEM_TABLES = frozenset(
+    {
+        "api_keys",
+        "datasets",
+        "dataset_glossary",
+        "dataset_relations",
+        "verified_examples",
+        "dashboards",
+        "dashboard_widgets",
+        "reports",
+    }
+)
 _MAX_MULTI_SAMPLE_TABLES = 4
 _MAX_MULTI_SAMPLE_COLS = 60
 _LEADING_ZERO_CODE_RE = re.compile(r"0\d+")
