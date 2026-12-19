@@ -16,14 +16,16 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from api.datasets import (
     get_dataset_profile,
+    get_examples_text_for_tables,
     get_glossary_text_for_table,
     get_glossary_text_for_tables,
+    get_published_glossary_items_for_tables,
     get_relations_for_tables,
     list_glossary,
     list_relations,
@@ -340,6 +342,20 @@ def check_answerable(
     }
 
 
+def _summarize_trace(trace: Mapping[str, Any] | None) -> dict[str, Any]:
+    """将 QueryEngine trace 压缩为适合 MCP 返回的轻量摘要（OPT-14）。"""
+    t = trace if isinstance(trace, Mapping) else {}
+    timings = t.get("stage_timings_ms")
+    return {
+        "matched_glossary_count": len(t.get("matched_glossary") or ()),
+        "matched_examples_count": len(t.get("matched_examples") or ()),
+        "guard_events_count": len(t.get("guard_events") or ()),
+        "probe_events_count": len(t.get("probe_events") or ()),
+        "fanout_events_count": len(t.get("fanout_events") or ()),
+        "stage_timings_ms": dict(timings) if isinstance(timings, Mapping) else {},
+    }
+
+
 def ask_dataset(
     question: str,
     dataset_id: str = "orders",
@@ -357,6 +373,11 @@ def ask_dataset(
     resolved_db = _resolve_db_path(db_path)
     pairs = _resolve_scope_pairs(resolved_db, dataset_id=dataset_id, dataset_ids=dataset_ids)
     table_names = [tbl for _, tbl in pairs]
+    scope_ds_ids = [ds_id for ds_id, _ in pairs]
+    published_glossary = get_published_glossary_items_for_tables(resolved_db, pairs)
+    examples_text, matched_examples = get_examples_text_for_tables(
+        resolved_db, cleaned_q, scope_ds_ids
+    )
 
     if len(pairs) > 1:
         profiles_map = {
@@ -392,11 +413,18 @@ def ask_dataset(
         if glossary_text:
             engine_kwargs["glossary_text"] = glossary_text
 
+    if published_glossary:
+        engine_kwargs["matched_glossary"] = published_glossary
+    if examples_text:
+        engine_kwargs["examples_text"] = examples_text
+        engine_kwargs["matched_examples"] = matched_examples
+
     with QueryEngine(**engine_kwargs) as engine:
         result = engine.ask(
             cleaned_q, clean_result=clean_result, max_retries=safe_retries
         )
 
+    trace_summary = _summarize_trace(result.get("trace"))
     if result.get("error"):
         return {
             "question": result.get("question", cleaned_q),
@@ -413,6 +441,7 @@ def ask_dataset(
             "probed": bool(result.get("probed", False)),
             "tables_used": list(result.get("tables_used") or []),
             "fanout_warning": result.get("fanout_warning"),
+            "trace_summary": trace_summary,
             "error": result["error"],
             "error_code": result.get("error_code"),
         }
@@ -440,6 +469,7 @@ def ask_dataset(
         "probed": bool(result.get("probed", False)),
         "tables_used": list(result.get("tables_used") or []),
         "fanout_warning": result.get("fanout_warning"),
+        "trace_summary": trace_summary,
         "error": None,
         "error_code": None,
     }

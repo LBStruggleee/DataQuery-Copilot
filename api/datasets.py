@@ -19,6 +19,11 @@ from typing import Any
 import pandas as pd
 
 from src.data_loader import DataLoader, optimize_dataframe_dtypes
+from src.example_store import (
+    format_examples_for_prompt,
+    match_examples,
+    validate_example_sql,
+)
 from src.relation_inferrer import infer_table_relations
 
 from .errors import APIError, ErrorCode
@@ -35,7 +40,16 @@ _ALLOWED_EXTS = (".csv", ".xlsx")
 _BATCH_ALLOWED_EXTS = (".csv", ".xlsx", ".sqlite", ".db")
 _SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
 _EXCLUDED_SYSTEM_TABLES = frozenset(
-    {"api_keys", "datasets", "dataset_glossary", "dataset_relations"}
+    {
+        "api_keys",
+        "datasets",
+        "dataset_glossary",
+        "dataset_relations",
+        "verified_examples",
+        "dashboards",
+        "dashboard_widgets",
+        "reports",
+    }
 )
 MAX_IMPORT_TABLES = 20
 MAX_SQLITE_TABLE_ROWS = 200_000
@@ -43,11 +57,18 @@ MAX_RELATIONS = 50
 MAX_MULTI_DATASETS = 10
 VALID_CARDINALITIES = frozenset({"1:1", "1:N", "N:1", "M:N"})
 VALID_RELATION_SOURCES = frozenset({"fk", "inferred", "manual"})
-# OPT-04：数据集业务口径词典容量限制
+# OPT-04 / OPT-13：数据集业务口径词典容量与枚举限制
 MAX_GLOSSARY_TERMS = 30
 MAX_GLOSSARY_TERM_LEN = 60
 MAX_GLOSSARY_DEF_LEN = 200
 MAX_GLOSSARY_SQL_LEN = 200
+MAX_GLOSSARY_SYNONYMS_LEN = 200
+VALID_GLOSSARY_STATUSES = frozenset({"draft", "published"})
+VALID_GLOSSARY_RULE_TYPES = frozenset({"metric", "filter_rule"})
+# OPT-12：Verified Examples 状态枚举与限制
+VALID_EXAMPLE_STATUSES = frozenset({"draft", "published"})
+MAX_EXAMPLE_QUESTION_LEN = 300
+MAX_EXAMPLE_SQL_LEN = 4000
 
 
 def init_dataset_tables(db_path: str) -> None:
@@ -66,6 +87,9 @@ def init_dataset_tables(db_path: str) -> None:
             "definition TEXT NOT NULL, "
             "sql_expr TEXT NOT NULL DEFAULT '', "
             "updated_at TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'published', "
+            "synonyms TEXT NOT NULL DEFAULT '', "
+            "rule_type TEXT NOT NULL DEFAULT 'metric', "
             "UNIQUE(dataset_id, term)"
             ")"
         )
@@ -82,12 +106,37 @@ def init_dataset_tables(db_path: str) -> None:
             "UNIQUE(left_dataset_id, left_col, right_dataset_id, right_col)"
             ")"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS verified_examples ("
+            "id TEXT PRIMARY KEY, "
+            "question TEXT NOT NULL, "
+            "sql_text TEXT NOT NULL, "
+            "dataset_ids_json TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'published', "
+            "use_count INTEGER NOT NULL DEFAULT 0, "
+            "updated_at TEXT NOT NULL"
+            ")"
+        )
         # 幂等迁移：历史库若缺少 profile_json / group_id 列则补齐
         cols = {row[1] for row in conn.execute("PRAGMA table_info(datasets)").fetchall()}
         if "profile_json" not in cols:
             conn.execute("ALTER TABLE datasets ADD COLUMN profile_json TEXT")
         if "group_id" not in cols:
             conn.execute("ALTER TABLE datasets ADD COLUMN group_id TEXT")
+        # 幂等迁移（OPT-13）：历史库若缺少 status / synonyms / rule_type 列则补齐
+        g_cols = {row[1] for row in conn.execute("PRAGMA table_info(dataset_glossary)").fetchall()}
+        if "status" not in g_cols:
+            conn.execute(
+                "ALTER TABLE dataset_glossary ADD COLUMN status TEXT NOT NULL DEFAULT 'published'"
+            )
+        if "synonyms" not in g_cols:
+            conn.execute(
+                "ALTER TABLE dataset_glossary ADD COLUMN synonyms TEXT NOT NULL DEFAULT ''"
+            )
+        if "rule_type" not in g_cols:
+            conn.execute(
+                "ALTER TABLE dataset_glossary ADD COLUMN rule_type TEXT NOT NULL DEFAULT 'metric'"
+            )
         conn.commit()
     finally:
         conn.close()
@@ -664,13 +713,23 @@ def _validate_glossary_dataset_id(db_path: str, dataset_id: str) -> str:
     return cleaned
 
 
+def _normalize_glossary_synonyms(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        parts = [str(item).strip() for item in raw if str(item).strip()]
+        return ", ".join(parts)
+    return str(raw).strip()
+
+
 def list_glossary(db_path: str, dataset_id: str) -> list[dict[str, Any]]:
-    """读取指定数据集的业务口径词典列表。"""
+    """读取指定数据集的业务口径词典列表（含 OPT-13 status/synonyms/rule_type）。"""
     scope_id = _validate_glossary_dataset_id(db_path, dataset_id)
     conn = sqlite3.connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT id, dataset_id, term, definition, sql_expr, updated_at "
+            "SELECT id, dataset_id, term, definition, sql_expr, updated_at, "
+            "status, synonyms, rule_type "
             "FROM dataset_glossary WHERE dataset_id = ? ORDER BY term",
             (scope_id,),
         ).fetchall()
@@ -684,6 +743,9 @@ def list_glossary(db_path: str, dataset_id: str) -> list[dict[str, Any]]:
             "definition": r[3],
             "sql_expr": r[4],
             "updated_at": r[5],
+            "status": r[6] or "published",
+            "synonyms": r[7] or "",
+            "rule_type": r[8] or "metric",
         }
         for r in rows
     ]
@@ -692,7 +754,7 @@ def list_glossary(db_path: str, dataset_id: str) -> list[dict[str, Any]]:
 def replace_glossary(
     db_path: str, dataset_id: str, items: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """整套校验并原子替换指定数据集的业务口径词典（OPT-04）。"""
+    """整套校验并原子替换指定数据集的业务口径词典（OPT-04 / OPT-13）。"""
     scope_id = _validate_glossary_dataset_id(db_path, dataset_id)
     if len(items) > MAX_GLOSSARY_TERMS:
         raise APIError(
@@ -701,7 +763,7 @@ def replace_glossary(
             f"单个数据集业务词典最多支持 {MAX_GLOSSARY_TERMS} 条术语",
         )
 
-    normalized: list[tuple[str, str, str, str, str, str]] = []
+    normalized: list[tuple[str, str, str, str, str, str, str, str, str]] = []
     seen_terms: set[str] = set()
     now = datetime.now().isoformat(timespec="seconds")
 
@@ -709,6 +771,11 @@ def replace_glossary(
         term = str(raw.get("term") or "").strip()
         definition = str(raw.get("definition") or "").strip()
         sql_expr = str(raw.get("sql_expr") or "").strip()
+        status_raw = raw.get("status")
+        status = "published" if status_raw is None or str(status_raw).strip() == "" else str(status_raw).strip().lower()
+        synonyms = _normalize_glossary_synonyms(raw.get("synonyms"))
+        rule_type_raw = raw.get("rule_type")
+        rule_type = "metric" if rule_type_raw is None or str(rule_type_raw).strip() == "" else str(rule_type_raw).strip().lower()
 
         if not term:
             raise APIError(ErrorCode.INVALID_QUESTION, 422, f"第 {idx} 条术语名称不能为空")
@@ -732,12 +799,32 @@ def replace_glossary(
                 422,
                 f"术语「{term}」SQL 表达式超过 {MAX_GLOSSARY_SQL_LEN} 字符上限",
             )
+        if status not in VALID_GLOSSARY_STATUSES:
+            raise APIError(
+                ErrorCode.INVALID_QUESTION,
+                422,
+                f"术语「{term}」状态非法: {status}（仅支持 draft / published）",
+            )
+        if len(synonyms) > MAX_GLOSSARY_SYNONYMS_LEN:
+            raise APIError(
+                ErrorCode.INVALID_QUESTION,
+                422,
+                f"术语「{term}」同义词超过 {MAX_GLOSSARY_SYNONYMS_LEN} 字符上限",
+            )
+        if rule_type not in VALID_GLOSSARY_RULE_TYPES:
+            raise APIError(
+                ErrorCode.INVALID_QUESTION,
+                422,
+                f"术语「{term}」规则类型非法: {rule_type}（仅支持 metric / filter_rule）",
+            )
 
         term_key = term.lower()
         if term_key in seen_terms:
             raise APIError(ErrorCode.INVALID_QUESTION, 422, f"术语重复: {term}")
         seen_terms.add(term_key)
-        normalized.append((secrets.token_hex(4), scope_id, term, definition, sql_expr, now))
+        normalized.append(
+            (secrets.token_hex(4), scope_id, term, definition, sql_expr, now, status, synonyms, rule_type)
+        )
 
     conn = sqlite3.connect(db_path)
     try:
@@ -746,8 +833,8 @@ def replace_glossary(
         if normalized:
             conn.executemany(
                 "INSERT INTO dataset_glossary "
-                "(id, dataset_id, term, definition, sql_expr, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "(id, dataset_id, term, definition, sql_expr, updated_at, status, synonyms, rule_type) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 normalized,
             )
         conn.commit()
@@ -761,21 +848,69 @@ def replace_glossary(
 
 
 def format_glossary_text(items: list[dict[str, Any]]) -> str:
-    """将业务词典条目格式化为注入 System Prompt 的紧凑文本。"""
+    """将已发布的业务词典条目格式化为注入 System Prompt 的紧凑文本（OPT-13）。"""
     lines: list[str] = []
     for item in items:
+        status = str(item.get("status") or "published").strip().lower()
+        if status != "published":
+            continue
         term = str(item.get("term") or "").strip()
         definition = str(item.get("definition") or "").strip()
         sql_expr = str(item.get("sql_expr") or "").strip()
+        synonyms = str(item.get("synonyms") or "").strip()
+        rule_type = str(item.get("rule_type") or "metric").strip().lower()
         if not term:
             continue
+        prefix = "[过滤规则] " if rule_type == "filter_rule" else ""
+        syn_part = f"（同义词: {synonyms}）" if synonyms else ""
         expr_part = f"；参考 SQL 口径: {sql_expr}" if sql_expr else ""
-        lines.append(f"- {term}: {definition}{expr_part}")
+        lines.append(f"- {prefix}{term}{syn_part}: {definition}{expr_part}")
     return "\n".join(lines)
 
 
+def _fetch_published_glossary_rows(
+    conn: sqlite3.Connection, dataset_id: str, g_cols: set[str]
+) -> list[dict[str, Any]]:
+    has_status = "status" in g_cols
+    has_synonyms = "synonyms" in g_cols
+    has_rule_type = "rule_type" in g_cols
+    select_cols = [
+        "id" if "id" in g_cols else "''",
+        "dataset_id",
+        "term",
+        "definition",
+        "sql_expr",
+        "updated_at" if "updated_at" in g_cols else "''",
+        "status" if has_status else "'published'",
+        "synonyms" if has_synonyms else "''",
+        "rule_type" if has_rule_type else "'metric'",
+    ]
+    where = "dataset_id = ?"
+    params: tuple[Any, ...] = (dataset_id,)
+    if has_status:
+        where += " AND status = 'published'"
+    rows = conn.execute(
+        f"SELECT {', '.join(select_cols)} FROM dataset_glossary WHERE {where} ORDER BY term",
+        params,
+    ).fetchall()
+    return [
+        {
+            "id": r[0],
+            "dataset_id": r[1],
+            "term": r[2],
+            "definition": r[3],
+            "sql_expr": r[4],
+            "updated_at": r[5],
+            "status": r[6] or "published",
+            "synonyms": r[7] or "",
+            "rule_type": r[8] or "metric",
+        }
+        for r in rows
+    ]
+
+
 def get_glossary_text_for_table(db_path: str, table_name: str) -> str:
-    """按物理表名零建库安全读取对应数据集的词典文本；无词典或库缺失返回空串。"""
+    """按物理表名零建库安全读取对应数据集的已发布词典文本；无词典或库缺失返回空串。"""
     if not Path(db_path).is_file():
         return ""
     conn = sqlite3.connect(db_path)
@@ -798,39 +933,55 @@ def get_glossary_text_for_table(db_path: str, table_name: str) -> str:
                 dataset_id = row[0]
         if not dataset_id:
             return ""
-        rows = conn.execute(
-            "SELECT term, definition, sql_expr FROM dataset_glossary "
-            "WHERE dataset_id = ? ORDER BY term",
-            (dataset_id,),
-        ).fetchall()
+        g_cols = {row[1] for row in conn.execute("PRAGMA table_info(dataset_glossary)").fetchall()}
+        items = _fetch_published_glossary_rows(conn, dataset_id, g_cols)
     except sqlite3.Error:
         return ""
     finally:
         conn.close()
 
-    items = [{"term": r[0], "definition": r[1], "sql_expr": r[2]} for r in rows]
     return format_glossary_text(items)
+
+
+def get_published_glossary_items_for_tables(
+    db_path: str, dataset_table_pairs: Sequence[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    """零建库安全读取选中数据集的已发布词典条目（按术语去重），供 Prompt 与 Trace 共用。"""
+    if not Path(db_path).is_file() or not dataset_table_pairs:
+        return []
+    merged: list[dict[str, Any]] = []
+    seen_terms: set[str] = set()
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "dataset_glossary" not in tables:
+            return []
+        g_cols = {row[1] for row in conn.execute("PRAGMA table_info(dataset_glossary)").fetchall()}
+        for ds_id, tbl_name in dataset_table_pairs:
+            scope_id = "orders" if (ds_id == "orders" or tbl_name == "orders") else ds_id
+            items = _fetch_published_glossary_rows(conn, scope_id, g_cols)
+            for item in items:
+                t_key = str(item.get("term") or "").strip().lower()
+                if t_key and t_key not in seen_terms:
+                    seen_terms.add(t_key)
+                    merged.append(item)
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return merged
 
 
 def get_glossary_text_for_tables(
     db_path: str, dataset_table_pairs: Sequence[tuple[str, str]]
 ) -> str:
-    """合并多个选中数据集的业务口径词典（按术语去重）并格式化。"""
-    if not Path(db_path).is_file() or not dataset_table_pairs:
-        return ""
-    merged: list[dict[str, Any]] = []
-    seen_terms: set[str] = set()
-    for ds_id, tbl_name in dataset_table_pairs:
-        if ds_id == "orders" or tbl_name == "orders":
-            text_items = list_glossary(db_path, "orders") if Path(db_path).is_file() else []
-        else:
-            init_dataset_tables(db_path)
-            text_items = list_glossary(db_path, ds_id)
-        for item in text_items:
-            t_key = str(item.get("term") or "").strip().lower()
-            if t_key and t_key not in seen_terms:
-                seen_terms.add(t_key)
-                merged.append(item)
+    """合并多个选中数据集的已发布业务口径词典（按术语去重）并格式化。"""
+    merged = get_published_glossary_items_for_tables(db_path, dataset_table_pairs)
     return format_glossary_text(merged)
 
 
@@ -991,3 +1142,328 @@ def get_relations_for_tables(
             "confidence": 1.0 if rel["source"] in ("fk", "manual") else 0.9,
         })
     return result
+
+
+def _normalize_example_dataset_ids(dataset_ids: Sequence[str]) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in dataset_ids:
+        ds_id = str(raw or "").strip()
+        if ds_id and ds_id.lower() not in seen:
+            seen.add(ds_id.lower())
+            deduped.append(ds_id)
+    if not deduped:
+        raise APIError(ErrorCode.INVALID_QUESTION, 422, "dataset_ids 不能为空")
+    return deduped
+
+
+def _row_to_example(row: tuple[Any, ...]) -> dict[str, Any]:
+    try:
+        parsed_ids = json.loads(row[3]) if row[3] else []
+        if not isinstance(parsed_ids, list):
+            parsed_ids = []
+    except ValueError:
+        parsed_ids = []
+    return {
+        "id": row[0],
+        "question": row[1],
+        "sql_text": row[2],
+        "dataset_ids": [str(item) for item in parsed_ids],
+        "status": row[4] or "published",
+        "use_count": int(row[5] or 0),
+        "updated_at": row[6],
+    }
+
+
+def list_examples(
+    db_path: str,
+    dataset_ids: Sequence[str] | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """读取 Verified Examples 列表，可选按 dataset_ids 交集与 status 过滤（OPT-12）。"""
+    init_dataset_tables(db_path)
+    status_filter: str | None = None
+    if status is not None and str(status).strip():
+        status_filter = str(status).strip().lower()
+        if status_filter not in VALID_EXAMPLE_STATUSES:
+            raise APIError(
+                ErrorCode.INVALID_QUESTION,
+                422,
+                f"非法样例状态: {status}（仅支持 draft / published）",
+            )
+    scope = {str(d).strip().lower() for d in (dataset_ids or ()) if str(d).strip()}
+
+    conn = sqlite3.connect(db_path)
+    try:
+        if status_filter:
+            rows = conn.execute(
+                "SELECT id, question, sql_text, dataset_ids_json, status, use_count, updated_at "
+                "FROM verified_examples WHERE status = ? "
+                "ORDER BY use_count DESC, updated_at DESC, id",
+                (status_filter,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, question, sql_text, dataset_ids_json, status, use_count, updated_at "
+                "FROM verified_examples ORDER BY use_count DESC, updated_at DESC, id"
+            ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = _row_to_example(row)
+        if scope and not (scope & {d.lower() for d in item["dataset_ids"]}):
+            continue
+        items.append(item)
+    return items
+
+
+def create_example(
+    db_path: str,
+    question: str,
+    sql_text: str,
+    dataset_ids: Sequence[str],
+    status: str = "published",
+) -> dict[str, Any]:
+    """创建 Verified Example；强校验 SQL 只读性，非法 SQL 抛 APIError(SQL_REJECTED, 422)。"""
+    init_dataset_tables(db_path)
+    cleaned_q = str(question or "").strip()
+    if not cleaned_q:
+        raise APIError(ErrorCode.INVALID_QUESTION, 422, "样例问题不能为空")
+    if len(cleaned_q) > MAX_EXAMPLE_QUESTION_LEN:
+        raise APIError(
+            ErrorCode.INVALID_QUESTION,
+            422,
+            f"样例问题超过 {MAX_EXAMPLE_QUESTION_LEN} 字符上限",
+        )
+    if len(str(sql_text or "")) > MAX_EXAMPLE_SQL_LEN:
+        raise APIError(
+            ErrorCode.SQL_REJECTED,
+            422,
+            f"样例 SQL 超过 {MAX_EXAMPLE_SQL_LEN} 字符上限",
+        )
+    try:
+        validated_sql = validate_example_sql(sql_text)
+    except ValueError as exc:
+        raise APIError(ErrorCode.SQL_REJECTED, 422, f"样例 SQL 未通过只读校验: {exc}") from exc
+
+    norm_ds_ids = _normalize_example_dataset_ids(dataset_ids)
+    norm_status = str(status or "published").strip().lower()
+    if norm_status not in VALID_EXAMPLE_STATUSES:
+        raise APIError(
+            ErrorCode.INVALID_QUESTION,
+            422,
+            f"非法样例状态: {status}（仅支持 draft / published）",
+        )
+
+    example_id = secrets.token_hex(4)
+    now = datetime.now().isoformat(timespec="seconds")
+    ds_json = json.dumps(norm_ds_ids, ensure_ascii=False)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO verified_examples "
+            "(id, question, sql_text, dataset_ids_json, status, use_count, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?)",
+            (example_id, cleaned_q, validated_sql, ds_json, norm_status, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "id": example_id,
+        "question": cleaned_q,
+        "sql_text": validated_sql,
+        "dataset_ids": norm_ds_ids,
+        "status": norm_status,
+        "use_count": 0,
+        "updated_at": now,
+    }
+
+
+def update_example(
+    db_path: str,
+    example_id: str,
+    *,
+    question: str | None = None,
+    sql_text: str | None = None,
+    dataset_ids: Sequence[str] | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """更新指定 Verified Example；若更新 sql_text 则重新执行只读校验。"""
+    init_dataset_tables(db_path)
+    ex_id = str(example_id or "").strip()
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT id, question, sql_text, dataset_ids_json, status, use_count, updated_at "
+            "FROM verified_examples WHERE id = ?",
+            (ex_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise APIError(ErrorCode.TABLE_NOT_FOUND, 404, f"样例不存在：{ex_id}")
+
+    current = _row_to_example(row)
+    new_q = current["question"]
+    if question is not None:
+        new_q = str(question).strip()
+        if not new_q:
+            raise APIError(ErrorCode.INVALID_QUESTION, 422, "样例问题不能为空")
+        if len(new_q) > MAX_EXAMPLE_QUESTION_LEN:
+            raise APIError(
+                ErrorCode.INVALID_QUESTION,
+                422,
+                f"样例问题超过 {MAX_EXAMPLE_QUESTION_LEN} 字符上限",
+            )
+
+    new_sql = current["sql_text"]
+    if sql_text is not None:
+        if len(str(sql_text)) > MAX_EXAMPLE_SQL_LEN:
+            raise APIError(
+                ErrorCode.SQL_REJECTED,
+                422,
+                f"样例 SQL 超过 {MAX_EXAMPLE_SQL_LEN} 字符上限",
+            )
+        try:
+            new_sql = validate_example_sql(sql_text)
+        except ValueError as exc:
+            raise APIError(ErrorCode.SQL_REJECTED, 422, f"样例 SQL 未通过只读校验: {exc}") from exc
+
+    new_ds_ids = current["dataset_ids"]
+    if dataset_ids is not None:
+        new_ds_ids = _normalize_example_dataset_ids(dataset_ids)
+
+    new_status = current["status"]
+    if status is not None:
+        new_status = str(status).strip().lower()
+        if new_status not in VALID_EXAMPLE_STATUSES:
+            raise APIError(
+                ErrorCode.INVALID_QUESTION,
+                422,
+                f"非法样例状态: {status}（仅支持 draft / published）",
+            )
+
+    now = datetime.now().isoformat(timespec="seconds")
+    ds_json = json.dumps(new_ds_ids, ensure_ascii=False)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE verified_examples "
+            "SET question = ?, sql_text = ?, dataset_ids_json = ?, status = ?, updated_at = ? "
+            "WHERE id = ?",
+            (new_q, new_sql, ds_json, new_status, now, ex_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "id": ex_id,
+        "question": new_q,
+        "sql_text": new_sql,
+        "dataset_ids": new_ds_ids,
+        "status": new_status,
+        "use_count": current["use_count"],
+        "updated_at": now,
+    }
+
+
+def delete_example(db_path: str, example_id: str) -> bool:
+    """删除指定 Verified Example，返回是否确实删除。"""
+    init_dataset_tables(db_path)
+    ex_id = str(example_id or "").strip()
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("DELETE FROM verified_examples WHERE id = ?", (ex_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def increment_example_use_count(db_path: str, example_ids: Sequence[str]) -> int:
+    """递增命中样例的使用次数（零建库安全）。"""
+    clean_ids = [str(eid).strip() for eid in (example_ids or ()) if str(eid).strip()]
+    if not clean_ids or not Path(db_path).is_file():
+        return 0
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "verified_examples" not in tables:
+            return 0
+        placeholders = ", ".join("?" for _ in clean_ids)
+        cur = conn.execute(
+            f"UPDATE verified_examples SET use_count = use_count + 1 WHERE id IN ({placeholders})",
+            tuple(clean_ids),
+        )
+        conn.commit()
+        return cur.rowcount
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
+def get_examples_text_for_tables(
+    db_path: str,
+    question: str,
+    dataset_ids: Sequence[str],
+    top_k: int = 3,
+) -> tuple[str, list[dict[str, Any]]]:
+    """零建库安全检索与问题最匹配的已发布样例文本及元数据（OPT-12）。"""
+    clean_ds_ids = [str(d).strip() for d in (dataset_ids or ()) if str(d).strip()]
+    if not Path(db_path).is_file() or not question or not clean_ds_ids or top_k <= 0:
+        return "", []
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "verified_examples" not in tables:
+            return "", []
+        rows = conn.execute(
+            "SELECT id, question, sql_text, dataset_ids_json, status, use_count, updated_at "
+            "FROM verified_examples WHERE status = 'published' "
+            "ORDER BY use_count DESC, updated_at DESC, id"
+        ).fetchall()
+        table_names: list[str] = []
+        ds_table_map: dict[str, str] = {}
+        if "datasets" in tables:
+            for d_id, t_name in conn.execute("SELECT id, table_name FROM datasets").fetchall():
+                ds_table_map[str(d_id)] = str(t_name)
+        for ds_id in clean_ds_ids:
+            if ds_id == "orders":
+                table_names.append("orders")
+            elif ds_id in ds_table_map:
+                table_names.append(ds_table_map[ds_id])
+            else:
+                table_names.append(ds_id)
+    except sqlite3.Error:
+        return "", []
+    finally:
+        conn.close()
+
+    examples = [_row_to_example(r) for r in rows]
+    matched = match_examples(
+        question,
+        examples,
+        table_names=table_names,
+        top_k=top_k,
+        dataset_ids=clean_ds_ids,
+    )
+    if not matched:
+        return "", []
+    return format_examples_for_prompt(matched), matched

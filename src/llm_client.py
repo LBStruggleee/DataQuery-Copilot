@@ -86,6 +86,7 @@ class LLMClient:
         question: str,
         schema_text: str,
         glossary_text: Optional[str] = None,
+        examples_text: Optional[str] = None,
     ) -> str:
         """
         根据自然语言问题和数据库 schema 生成 SQL
@@ -94,11 +95,14 @@ class LLMClient:
             question: 用户的自然语言问题，如"上个月销售额最高的品类"
             schema_text: 数据库表结构描述（来自 DataLoader.get_schema_text）
             glossary_text: 可选业务口径与术语定义文本（OPT-04）
+            examples_text: 可选参考标准查询样例文本（OPT-12 / OPT-14）
 
         Returns:
             SQL 查询语句字符串
         """
-        system_prompt = self._build_system_prompt(schema_text, glossary_text=glossary_text)
+        system_prompt = self._build_system_prompt(
+            schema_text, glossary_text=glossary_text, examples_text=examples_text
+        )
         user_prompt = self._build_user_prompt(question)
 
         response = self.client.chat.completions.create(
@@ -121,10 +125,13 @@ class LLMClient:
         return sql
 
     def _build_system_prompt(
-        self, schema_text: str, glossary_text: Optional[str] = None
+        self,
+        schema_text: str,
+        glossary_text: Optional[str] = None,
+        examples_text: Optional[str] = None,
     ) -> str:
         """
-        构建 System Prompt — Prompt 工程的核心（OPT-04 精简无硬编码示例 + Glossary 注入 + 拒答边界）
+        构建 System Prompt — Prompt 工程的核心（OPT-04 精简无硬编码示例 + Glossary 注入 + Verified Examples + 拒答边界）
         """
         cleaned_glossary = (glossary_text or "").strip()
         glossary_block = (
@@ -132,11 +139,18 @@ class LLMClient:
             if cleaned_glossary
             else ""
         )
+        cleaned_examples = (examples_text or "").strip()
+        examples_block = (
+            f"\n参考标准查询样例 (VERIFIED EXAMPLES):\n{cleaned_examples}\n"
+            if cleaned_examples
+            else ""
+        )
         return (
             "你是一个专业的 SQLite 只读数据分析师。\n\n"
             "数据库表结构如下：\n"
             f"{schema_text}\n"
-            f"{glossary_block}\n"
+            f"{glossary_block}"
+            f"{examples_block}\n"
             "请根据用户的问题与表结构，生成对应的 SQLite 查询语句。\n\n"
             "规则：\n"
             "1. 只生成单条只读 SQLite 查询语句（SELECT 或 WITH ... SELECT），禁止 INSERT/UPDATE/DELETE/DROP/PRAGMA/ATTACH 等任何修改或系统操作\n"
@@ -223,6 +237,7 @@ class LLMClient:
         error_message: str,
         history: Optional[list] = None,
         glossary_text: Optional[str] = None,
+        examples_text: Optional[str] = None,
     ) -> str:
         """
         SQL 自动修正 — 当执行失败时，把错误信息回传给 LLM 让它修正
@@ -237,11 +252,14 @@ class LLMClient:
             history: 历次失败的尝试列表，元素为 {"sql": ..., "error": ...}，
                      会写入 prompt 避免修正时原样重放旧写法
             glossary_text: 可选业务口径与术语定义文本（OPT-04）
+            examples_text: 可选参考标准查询样例文本（OPT-12 / OPT-14）
 
         Returns:
             修正后的 SQL 字符串
         """
-        system_prompt = self._build_system_prompt(schema_text, glossary_text=glossary_text)
+        system_prompt = self._build_system_prompt(
+            schema_text, glossary_text=glossary_text, examples_text=examples_text
+        )
 
         # 历次失败记录（不含当前这次），让 LLM 看到完整的失败轨迹
         prior_attempts = history or []

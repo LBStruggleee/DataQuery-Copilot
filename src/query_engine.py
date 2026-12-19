@@ -5,6 +5,7 @@
 实现「自然语言 → SQL 生成 → 安全校验 → 执行 → 清洗 → 返回」全链路。
 """
 
+import copy
 import hashlib
 import json
 import logging
@@ -115,6 +116,10 @@ class QueryEngine:
         table_profiles: Optional[Mapping[str, dict[str, Any]]] = None,
         relations: Optional[Sequence[Any]] = None,
         enable_fanout_guard: Optional[bool] = None,
+        examples_text: Optional[str] = None,
+        matched_examples: Optional[Sequence[dict]] = None,
+        matched_glossary: Optional[Sequence[dict]] = None,
+        enable_examples: Optional[bool] = None,
     ):
         self.loader = DataLoader(db_path)
         self.cleaner = DataCleaner()
@@ -139,11 +144,22 @@ class QueryEngine:
         self.enable_sql_guard = _resolve_bool_flag(enable_sql_guard, "DQC_SQLGLOT_GUARD_ENABLED", True)
         self.enable_empty_probe = _resolve_bool_flag(enable_empty_probe, "DQC_EMPTY_PROBE_ENABLED", True)
         self.enable_fanout_guard = _resolve_bool_flag(enable_fanout_guard, "DQC_FANOUT_GUARD_ENABLED", True)
+        self.enable_examples = _resolve_bool_flag(enable_examples, "DQC_EXAMPLES_ENABLED", True)
         self._table_profile = table_profile
         self._table_profiles: dict[str, dict[str, Any]] = dict(table_profiles) if table_profiles else {}
         self._relations: Optional[list[Any]] = list(relations) if relations is not None else None
         cleaned_glossary = glossary_text.strip() if glossary_text else ""
         self._glossary_text: Optional[str] = cleaned_glossary or None
+        cleaned_examples = examples_text.strip() if examples_text else ""
+        self._examples_text: Optional[str] = (cleaned_examples or None) if self.enable_examples else None
+        self._matched_examples: list[dict[str, Any]] = (
+            [dict(item) for item in (matched_examples or ())]
+            if self.enable_examples
+            else []
+        )
+        self._matched_glossary: list[dict[str, Any]] = [
+            dict(item) for item in (matched_glossary or ())
+        ]
 
         # 查询缓存：相同问题不重复调用 API，省成本 + 提速
         # OrderedDict 实现 LRU：命中即移到队尾，超限淘汰队首
@@ -212,12 +228,35 @@ class QueryEngine:
         if self._glossary_text:
             g_hash = hashlib.sha1(self._glossary_text.encode("utf-8")).hexdigest()[:8]
             cache_key = f"{cache_key}::g={g_hash}"
+        if self.enable_examples and self._examples_text:
+            e_hash = hashlib.sha1(self._examples_text.encode("utf-8")).hexdigest()[:8]
+            cache_key = f"{cache_key}::e={e_hash}"
         if self.enable_cache and cache_key in self._cache:
             self._cache.move_to_end(cache_key)
             cached = self._copy_result(self._cache[cache_key])
             cached["from_cache"] = True
             logger.info("[缓存] 命中缓存，跳过 API 调用")
             return cached
+
+        stage_timings_ms: dict[str, float] = {
+            "schema": 0.0,
+            "llm": 0.0,
+            "guard": 0.0,
+            "execute": 0.0,
+            "probe": 0.0,
+        }
+        trace: dict[str, Any] = {
+            "matched_glossary": [dict(g) for g in self._matched_glossary],
+            "matched_examples": (
+                [dict(ex) for ex in self._matched_examples]
+                if self.enable_examples
+                else []
+            ),
+            "guard_events": [],
+            "probe_events": [],
+            "fanout_events": [],
+            "stage_timings_ms": stage_timings_ms,
+        }
 
         result: dict[str, Any] = {
             "question": question,
@@ -233,9 +272,16 @@ class QueryEngine:
             "probed": False,
             "tables_used": [],
             "fanout_warning": None,
+            "trace": trace,
         }
 
+        def _add_timing(stage: str, started: float) -> None:
+            stage_timings_ms[stage] = round(
+                stage_timings_ms[stage] + (time.perf_counter() - started) * 1000.0, 2
+            )
+
         # 1. 获取表结构（OPT-01 / OPT-08：单表或带关系摘要的多表上下文；优先使用外部注入缓存）
+        schema_started = time.perf_counter()
         table_columns: dict[str, list[str]] = {}
         for tbl in self.table_names:
             t_info = self.loader.get_table_info(tbl)
@@ -275,19 +321,26 @@ class QueryEngine:
                 relations=self._relations,
                 include_profile=self.enable_profile,
             )
+        _add_timing("schema", schema_started)
+
+        llm_optional_kwargs: dict[str, Any] = {}
+        if self._glossary_text:
+            llm_optional_kwargs["glossary_text"] = self._glossary_text
+        if self.enable_examples and self._examples_text:
+            llm_optional_kwargs["examples_text"] = self._examples_text
 
         # 2. 调用 LLM 生成 SQL
+        llm_started = time.perf_counter()
         try:
-            if self._glossary_text:
-                sql = self.llm.generate_sql(question, schema_text, glossary_text=self._glossary_text)
-            else:
-                sql = self.llm.generate_sql(question, schema_text)
+            sql = self.llm.generate_sql(question, schema_text, **llm_optional_kwargs)
             result["sql"] = sql
         except Exception as e:
+            _add_timing("llm", llm_started)
             result["error"] = f"SQL 生成失败: {e}"
             result["error_code"] = "SQL_GENERATION_FAILED"
             self._log_query(result)
             return result
+        _add_timing("llm", llm_started)
 
         # 2b. OPT-04：不可回答协议拦截（不计入 SQL_REJECTED，不浪费重试）
         unanswerable_reason = _parse_unanswerable(sql)
@@ -299,9 +352,16 @@ class QueryEngine:
 
         # 3. 安全校验（OPT-02：sqlglot AST 拦截；关闭时回退正则校验）
         guard_res: Optional[GuardResult] = None
+        guard_started = time.perf_counter()
         if self.enable_sql_guard:
             guard_res = check_read_query(sql)
+            _add_timing("guard", guard_started)
             if guard_res.is_security_violation:
+                trace["guard_events"].append({
+                    "stage": "initial_guard",
+                    "action": "blocked",
+                    "problems": list(guard_res.problems),
+                })
                 result["error"] = (
                     f"SQL 安全校验未通过（仅允许 SELECT 语句）\n"
                     f"LLM 生成的 SQL:\n{sql}\n\n"
@@ -310,15 +370,23 @@ class QueryEngine:
                 result["error_code"] = "SQL_REJECTED"
                 self._log_query(result)
                 return result
-        elif not self.llm.validate_sql(sql):
-            result["error"] = (
-                f"SQL 安全校验未通过（仅允许 SELECT 语句）\n"
-                f"LLM 生成的 SQL:\n{sql}\n\n"
-                f"请尝试换一种方式提问，或检查 LLM 是否返回了非 SELECT 语句"
-            )
-            result["error_code"] = "SQL_REJECTED"
-            self._log_query(result)
-            return result
+        else:
+            is_valid_sql = self.llm.validate_sql(sql)
+            _add_timing("guard", guard_started)
+            if not is_valid_sql:
+                trace["guard_events"].append({
+                    "stage": "initial_regex_guard",
+                    "action": "blocked",
+                    "problems": ["正则只读校验未通过"],
+                })
+                result["error"] = (
+                    f"SQL 安全校验未通过（仅允许 SELECT 语句）\n"
+                    f"LLM 生成的 SQL:\n{sql}\n\n"
+                    f"请尝试换一种方式提问，或检查 LLM 是否返回了非 SELECT 语句"
+                )
+                result["error_code"] = "SQL_REJECTED"
+                self._log_query(result)
+                return result
 
         result["valid"] = True
 
@@ -356,28 +424,22 @@ class QueryEngine:
                 max_retries,
                 reason,
             )
+            fix_llm_started = time.perf_counter()
             try:
-                if self._glossary_text:
-                    next_sql = self.llm.fix_sql(
-                        question,
-                        schema_text,
-                        current_sql,
-                        reason,
-                        history=failure_history[:-1],
-                        glossary_text=self._glossary_text,
-                    )
-                else:
-                    next_sql = self.llm.fix_sql(
-                        question,
-                        schema_text,
-                        current_sql,
-                        reason,
-                        history=failure_history[:-1],
-                    )
+                next_sql = self.llm.fix_sql(
+                    question,
+                    schema_text,
+                    current_sql,
+                    reason,
+                    history=failure_history[:-1],
+                    **llm_optional_kwargs,
+                )
             except Exception as fix_err:
+                _add_timing("llm", fix_llm_started)
                 result["error"] = f"SQL 自动修正失败: {fix_err}"
                 result["error_code"] = "SQL_GENERATION_FAILED"
                 return None, None, result
+            _add_timing("llm", fix_llm_started)
 
             fix_unans = _parse_unanswerable(next_sql)
             if fix_unans is not None:
@@ -391,16 +453,33 @@ class QueryEngine:
             result["retries"] = attempt_idx + 1
 
             next_guard: Optional[GuardResult] = None
+            retry_guard_started = time.perf_counter()
             if self.enable_sql_guard:
                 next_guard = check_read_query(next_sql)
+                _add_timing("guard", retry_guard_started)
                 if next_guard.is_security_violation:
+                    trace["guard_events"].append({
+                        "stage": "retry_guard",
+                        "action": "blocked",
+                        "attempt": attempt_idx + 1,
+                        "problems": list(next_guard.problems),
+                    })
                     result["error"] = "修正后的 SQL 安全校验未通过"
                     result["error_code"] = "SQL_REJECTED"
                     return None, None, result
-            elif not self.llm.validate_sql(next_sql):
-                result["error"] = "修正后的 SQL 安全校验未通过"
-                result["error_code"] = "SQL_REJECTED"
-                return None, None, result
+            else:
+                retry_ok = self.llm.validate_sql(next_sql)
+                _add_timing("guard", retry_guard_started)
+                if not retry_ok:
+                    trace["guard_events"].append({
+                        "stage": "retry_regex_guard",
+                        "action": "blocked",
+                        "attempt": attempt_idx + 1,
+                        "problems": ["正则只读校验未通过"],
+                    })
+                    result["error"] = "修正后的 SQL 安全校验未通过"
+                    result["error_code"] = "SQL_REJECTED"
+                    return None, None, result
 
             return next_sql, next_guard, None
 
@@ -408,8 +487,16 @@ class QueryEngine:
             # 4a. OPT-02：执行前 AST 解析 + 表/列拼写幻觉检查
             if self.enable_sql_guard:
                 if guard_res is None:
+                    g_started = time.perf_counter()
                     guard_res = check_read_query(sql)
+                    _add_timing("guard", g_started)
                 if not guard_res.valid:
+                    trace["guard_events"].append({
+                        "stage": "syntax_check",
+                        "action": "retry",
+                        "attempt": attempt,
+                        "problems": list(guard_res.problems),
+                    })
                     next_sql, next_guard, err_res = _attempt_fix(
                         sql, "; ".join(guard_res.problems), attempt
                     )
@@ -424,12 +511,20 @@ class QueryEngine:
 
                 stmt = guard_res.statement
                 if stmt is not None:
+                    sc_started = time.perf_counter()
                     schema_problems = check_schema_names(
                         stmt,
                         table_columns,
                         allowed_tables=self.table_names,
                     )
+                    _add_timing("guard", sc_started)
                     if schema_problems:
+                        trace["guard_events"].append({
+                            "stage": "schema_check",
+                            "action": "retry",
+                            "attempt": attempt,
+                            "problems": list(schema_problems),
+                        })
                         next_sql, next_guard, err_res = _attempt_fix(
                             sql, "; ".join(schema_problems), attempt
                         )
@@ -444,11 +539,13 @@ class QueryEngine:
 
                     # 4a-2. OPT-09：JOIN 扇出统计膨胀检测（最多自动提示修正 1 次；二次仍同或超限则非阻断告警放行）
                     if self.enable_fanout_guard and stmt.find(exp.Join) is not None:
+                        fo_started = time.perf_counter()
                         fanout_warnings = check_join_fanout(
                             stmt,
                             relations=self._relations or (),
                             profiles=profiles_map or None,
                         )
+                        _add_timing("guard", fo_started)
                         if fanout_warnings:
                             warning_msg = "; ".join(fanout_warnings)
                             if not fanout_retried and attempt < max_retries:
@@ -461,6 +558,10 @@ class QueryEngine:
                                 )
                                 if err_res is not None:
                                     logger.warning("JOIN 扇出修正未生效，保留原 SQL 附带告警执行: %s", warning_msg)
+                                    trace["fanout_events"].append({
+                                        "warning": warning_msg,
+                                        "outcome": "fallback_warning",
+                                    })
                                     sql = prev_sql
                                     guard_res = prev_guard
                                     result["sql"] = prev_sql
@@ -470,23 +571,38 @@ class QueryEngine:
                                     result["fanout_warning"] = warning_msg
                                 elif normalize_sql_for_compare(next_sql or "") == prev_norm:
                                     logger.warning("模型二次输出等价 JOIN SQL，非阻断放行并附带告警")
+                                    trace["fanout_events"].append({
+                                        "warning": warning_msg,
+                                        "outcome": "equivalent_sql",
+                                    })
                                     sql = prev_sql
                                     guard_res = prev_guard
                                     result["sql"] = prev_sql
                                     result["fanout_warning"] = warning_msg
                                 else:
+                                    trace["fanout_events"].append({
+                                        "warning": warning_msg,
+                                        "outcome": "retried",
+                                    })
                                     sql, guard_res = next_sql, next_guard  # type: ignore[assignment]
                                     continue
                             else:
+                                trace["fanout_events"].append({
+                                    "warning": warning_msg,
+                                    "outcome": "warning_only",
+                                })
                                 result["fanout_warning"] = warning_msg
 
             # 4b. 执行 SQLite 查询
             start_time = time.time()
+            exec_started = time.perf_counter()
             try:
                 df = self.loader.execute_query(sql, allowed_tables=self.table_names)
                 result["execution_time"] = round(time.time() - start_time, 3)
+                _add_timing("execute", exec_started)
             except TimeoutError as e:
                 result["execution_time"] = round(time.time() - start_time, 3)
+                _add_timing("execute", exec_started)
                 if probe_fallback is not None:
                     df = _restore_probe_fallback(str(e))
                     break
@@ -496,6 +612,7 @@ class QueryEngine:
                 return result
             except Exception as e:
                 result["execution_time"] = round(time.time() - start_time, 3)
+                _add_timing("execute", exec_started)
                 next_sql, next_guard, err_res = _attempt_fix(sql, str(e), attempt)
                 if err_res is not None:
                     if probe_fallback is not None:
@@ -513,6 +630,7 @@ class QueryEngine:
                 and attempt < max_retries
                 and df is not None
             ):
+                probe_started = time.perf_counter()
                 probe_stmt = guard_res.statement if guard_res is not None else None
                 if probe_stmt is None:
                     probe_guard = check_read_query(sql)
@@ -526,6 +644,7 @@ class QueryEngine:
                             self.loader, table_columns, probe_stmt, predicates  # type: ignore[arg-type]
                         )
                     feedback = format_probe_feedback(findings)
+                    _add_timing("probe", probe_started)
                     if feedback:
                         probe_fallback = {
                             "sql": sql,
@@ -537,17 +656,37 @@ class QueryEngine:
                         result["probed"] = True
                         next_sql, next_guard, err_res = _attempt_fix(sql, feedback, attempt)
                         if err_res is not None:
+                            trace["probe_events"].append({
+                                "triggered": True,
+                                "findings_count": len(findings),
+                                "feedback": feedback,
+                                "outcome": "fallback_restored",
+                            })
                             df = _restore_probe_fallback(str(result.get("error") or ""))
                             break
                         assert next_sql is not None
                         if normalize_sql_for_compare(next_sql) == normalize_sql_for_compare(sql):
                             # 模型在看到真实枚举后仍给出等价 SQL，尊重空结果并恢复原记录状态
+                            trace["probe_events"].append({
+                                "triggered": True,
+                                "findings_count": len(findings),
+                                "feedback": feedback,
+                                "outcome": "equivalent_sql",
+                            })
                             result["sql"] = sql
                             result["retries"] = probe_fallback["retries"]
                             probe_fallback = None
                             break
+                        trace["probe_events"].append({
+                            "triggered": True,
+                            "findings_count": len(findings),
+                            "feedback": feedback,
+                            "outcome": "retried",
+                        })
                         sql, guard_res = next_sql, next_guard
                         continue
+                else:
+                    _add_timing("probe", probe_started)
 
             probe_fallback = None
             break  # 执行成功且未触发探针，跳出重试循环
@@ -579,10 +718,12 @@ class QueryEngine:
 
     @staticmethod
     def _copy_result(result: dict) -> dict:
-        """复制结果字典，DataFrame 深拷贝，缓存与返回结果互不共享可变对象"""
+        """复制结果字典，DataFrame 与 trace 深拷贝，缓存与返回结果互不共享可变对象"""
         copied = dict(result)
         data = copied.get("data")
         copied["data"] = data.copy() if data is not None else None
+        if "trace" in copied and copied["trace"] is not None:
+            copied["trace"] = copy.deepcopy(copied["trace"])
         return copied
 
     def print_result(self, result: dict, max_rows: int = 20):
