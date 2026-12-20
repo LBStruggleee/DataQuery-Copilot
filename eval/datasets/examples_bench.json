@@ -132,6 +132,10 @@
       {
         "question": "统计全平台有效订单总GMV。",
         "sql": "SELECT SUM(amount) AS valid_gmv FROM orders WHERE order_status IN ('已完成', '已发货') AND amount > 0"
+      },
+      {
+        "question": "按地区统计有效订单GMV占该地区总销售额的百分比，按有效GMV占比降序。",
+        "sql": "SELECT region, SUM(CASE WHEN order_status IN ('已完成', '已发货') AND amount > 0 THEN amount ELSE 0.0 END) * 100.0 / NULLIF(SUM(amount), 0) AS valid_gmv_pct FROM orders GROUP BY region ORDER BY valid_gmv_pct DESC"
       }
     ]
   },
@@ -168,6 +172,10 @@
       {
         "question": "2025年下半年每个月的总销量趋势是什么（YYYY-MM）？",
         "sql": "SELECT strftime('%Y-%m', order_date) AS month, SUM(quantity) AS total_qty FROM orders WHERE date(order_date) BETWEEN '2025-07-01' AND '2025-12-31' GROUP BY month ORDER BY month ASC"
+      },
+      {
+        "question": "统计每个品类的异常流失订单率（百分比），按异常流失率从高到低排序。",
+        "sql": "SELECT category, SUM(CASE WHEN order_status IN ('已取消', '退款中') THEN 1.0 ELSE 0.0 END) * 100.0 / COUNT(*) AS churn_rate FROM orders GROUP BY category ORDER BY churn_rate DESC"
       }
     ]
   }

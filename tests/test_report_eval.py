@@ -84,6 +84,11 @@ class TestExamplesBenchmarkAndRunEvalFlags:
                     assert ex["question"].strip()
                     df_ex = pd.read_sql_query(ex["sql"], conn)
                     assert df_ex is not None
+                if "* 100.0" in case["gold_sql"]:
+                    assert any(
+                        "* 100.0" in ex["sql"] and "ROUND(" not in ex["sql"].upper()
+                        for ex in case["verified_examples"]
+                    ), f"{case['id']} 缺少未包裹 ROUND() 的百分比示例 SQL"
         finally:
             conn.close()
 

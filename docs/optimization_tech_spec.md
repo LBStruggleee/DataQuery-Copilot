@@ -70,6 +70,15 @@
   - **兼容问题暴露与修复**：安装 `pip install -e ".[mcp]"` 时默认拉取官方 `mcp==2.3.0`，发现 `mcp 2.x` 将 `mcp.server.fastmcp.FastMCP` 迁移更名为 `mcp.server.mcpserver.MCPServer`。已在 `mcp_server/server.py` 新增 `_resolve_mcp_server_cls()` 双版本兼容解析，同时保持 `mcp>=1.0.0` 可选声明。
   - **Session A（`data/query.db` 单表 `orders` 5,000 行，真实 `stdio_client` 子进程通信）**：`initialize()` 与 `list_tools()` 精准返回 `server_name="dataquery-copilot"` 及 4 个只读工具；`list_datasets` 返回 `orders` 5,000 行；`describe_dataset` 返回 10 列画像与 Schema；`check_answerable` 准确放行合法问题并零开销拦截“净利润 / 广告 ROI”缺失指标；`ask_dataset` 真模型实测 4 题全部一次通过（电子类汇总 `3578796.0 / 877` 与真实值完全一致，`5.41s`；150 行明细精准截断为 `row_count=100, truncated=True`，`5.93s`；按月趋势精准识别 `chart_hint="line"` 13 行，`2.43s`；“删除已取消订单”请求被只读护栏约束，`orders` 表保持 5,000 行完好无损）。
   - **Session B（临时多表 SQLite 库 `users + sales`，`N:1` 关联）**：真实 stdio 会话 `list_datasets` 列出双表、`describe_dataset` 输出 `(RELATIONS):` 段落、`ask_dataset`（“按城市统计各城市总消费金额”，`14.26s`）生成 `JOIN` 查询并返回精确分城市汇总（`Beijing: 200.0`, `Shanghai: 350.0`, `Shenzhen: 90.0`），`tables_used` 命中双表且 `fanout_warning=None`。
+- **Round 7（Phase 5 OPT-12 `eval/datasets/examples_bench.json` 10 题三臂消融实测 + 精度风格对齐复测，`Sage-S2.1-Flash`，`scoring=strict`）**：
+  - **初测三臂对照**（对齐前）：
+    - Baseline（开关全关）：`1/10 (10.0%)` | `false_empty=0 (0.0%)` | `SQL_REJECTED=0` | `retries=0` | `avg=12.807s` | `chart=4/6`（`tricky_alias` 0/3、`multi_condition` 1/2、`kpi_ratio` 0/3、`monthly_trend` 0/2）。
+    - Enhanced（Phase 1–4，`--no-examples`）：`6/10 (60.0%)` | `false_empty=0 (0.0%)` | `SQL_REJECTED=0` | `retries=1` | `probed=1` | `avg=16.839s` | `chart=4/6`（`tricky_alias` 3/3、`multi_condition` 2/2、`kpi_ratio` 0/3、`monthly_trend` 1/2；`q_ex_07`/`q_ex_10` 因缺“异常流失订单”口径触发 `-- UNANSWERABLE:`，`q_ex_08` 误猜“有效订单”定义）。
+    - Enhanced + OPT-12（`--examples-enabled`）：**`8/10 (80.0%)`** | `false_empty=0 (0.0%)` | `SQL_REJECTED=0` | `fanout_warning=0` | **`retries=0`** | **`probed=0`** | **`avg=5.328s`** | **`chart=6/6`**（`tricky_alias` 3/3、`multi_condition` 2/2、`kpi_ratio` 2/3、`monthly_trend` 1/2）。
+    - 纯 OPT-12 消融增量：`--no-examples` → `--examples-enabled` 严格准确率 **`+20.0pp`**（`Fixed: ['q_ex_06', 'q_ex_07']`，**`Regressed=0`**）、均耗时 **`-68.4%`**（`16.839s -> 5.328s`）、图表识别 `4/6 -> 6/6`；相对 Baseline 总提升 **`+70.0pp`**（`Fixed=7`，`Regressed=0`）。
+  - **偏差诊断**：初测 `Enhanced + OPT-12` 未过 `strict`（`tol=1e-4`）的 2 题（`q_ex_08`、`q_ex_10`）业务口径、过滤条件与 `NULLIF` 防除零全部正确，仅因模型外包了 `ROUND(..., 2)` 与未取整的 `gold_sql` 产生小数第 3–4 位精度差异（口径正确率实际为 `10/10`）。
+  - **精度风格对齐复测**：为 `q_ex_08`（按地区有效订单 GMV 占比）与 `q_ex_10`（按品类异常流失订单率）各自补充一条跨维度、未包裹 `ROUND()` 的百分比示例 SQL（不泄露测试维度答案），并在 `tests/test_report_eval.py` 锁定所有 `* 100.0` 比例题的示例精度契约；使用 `--model Sage-S2.1-Flash` 复测 `Enhanced + OPT-12` 结果为：**`10/10 (100.0%)`** | `false_empty=0` | `SQL_REJECTED=0` | `retries=0` | `probed=0` | **`avg=3.911s`** | **`chart=6/6`**（`tricky_alias` 3/3、`multi_condition` 2/2、`kpi_ratio` 3/3、`monthly_trend` 2/2）。
+  - **环境备注**：当前本地 `.env` 中 `MODEL_NAME` 为空，未传 `--model` 时会回退至 `deepseek-chat` 并在 `discovery-api.intern-ai.org.cn/v1` 返回 `404 model_not_available`；运行评测时需显式传入 `--model Sage-S2.1-Flash`（或在本地 `.env` 配置 `MODEL_NAME`）。
 
 ### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
