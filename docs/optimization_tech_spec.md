@@ -79,6 +79,19 @@
   - **偏差诊断**：初测 `Enhanced + OPT-12` 未过 `strict`（`tol=1e-4`）的 2 题（`q_ex_08`、`q_ex_10`）业务口径、过滤条件与 `NULLIF` 防除零全部正确，仅因模型外包了 `ROUND(..., 2)` 与未取整的 `gold_sql` 产生小数第 3–4 位精度差异（口径正确率实际为 `10/10`）。
   - **精度风格对齐复测**：为 `q_ex_08`（按地区有效订单 GMV 占比）与 `q_ex_10`（按品类异常流失订单率）各自补充一条跨维度、未包裹 `ROUND()` 的百分比示例 SQL（不泄露测试维度答案），并在 `tests/test_report_eval.py` 锁定所有 `* 100.0` 比例题的示例精度契约；使用 `--model Sage-S2.1-Flash` 复测 `Enhanced + OPT-12` 结果为：**`10/10 (100.0%)`** | `false_empty=0` | `SQL_REJECTED=0` | `retries=0` | `probed=0` | **`avg=3.911s`** | **`chart=6/6`**（`tricky_alias` 3/3、`multi_condition` 2/2、`kpi_ratio` 3/3、`monthly_trend` 2/2）。
   - **环境备注**：当前本地 `.env` 中 `MODEL_NAME` 为空，未传 `--model` 时会回退至 `deepseek-chat` 并在 `discovery-api.intern-ai.org.cn/v1` 返回 `404 model_not_available`；运行评测时需显式传入 `--model Sage-S2.1-Flash`（或在本地 `.env` 配置 `MODEL_NAME`）。
+- **Round 8（Phase 6 OPT-16 多步分析报告并发/超时/模式透出改造 + 3 场景真机实测 + 前端视觉/交互回归，Commit `acfc97c`，`Sage-S2.1-Flash`）**：
+  - **改造前痛点（首次实机 E2E）**：`REQUEST_TIMEOUT_MS=30s` 导致 `/api/v1/reports/plan`（`52.5s`）与 2 步 `/api/v1/reports`（`151.0s`）必然前端超时，且 `plan` / `synthesize` 静默回退为确定性模板；同时截图抓到 Toast 遮挡柱状图 X 轴、`删除看板` 无边框样式不统一、侧栏数据源名孤字换行、`amount` 误标 `唯一`、报告空态文案写死“在左侧”、原始 UTC ISO 时间戳、新钉选卡片初始为空共 7 项 UI/UX 缺陷。
+  - **工程改造（`acfc97c`）**：
+    - 后端：`execute_report_plan` 引入有界并发（`DQC_REPORT_MAX_WORKERS=3`，严格保序 `art_1..art_N` 与单步故障隔离）；`plan_report_subquestions_with_meta` / `synthesize_report` 显式透出 `plan_mode` / `generation_mode`（`llm` \| `fallback`）与 `fallback_reason`；报告专用 LLM 超时 `DQC_REPORT_LLM_TIMEOUT=60s`。
+    - 前端：独立超时 `REPORT_PLAN_TIMEOUT_MS=75s` / `REPORT_GENERATE_TIMEOUT_MS=240s`（普通查数保持 `30s`）；新增 `formatLocalDateTime`；看板进入/切换时自动确定性刷新（零 LLM）；修复全部 7 项 UI/UX 缺陷并透出报告模式徽章与回退原因。
+  - **3 场景真机实测（均含 4 个子问题并发执行，`DQC_REPORT_MAX_WORKERS=3`）**：
+    - **S1（品类销售与订单状态，`rpt_da3285f47c6d`）**：`plan=21.6s`（`fallback`：`Unterminated string`）| `report=92.0s`（`fallback`：`LLM 返回为空`）| 工件 `4/4` | 证据核验 **`13/13`**（`verified=true`）| Markdown `5,275` 字符。
+    - **S2（地区支付与高额订单，`rpt_8c3c80358702`）**：`plan=21.7s`（**`llm`**）| `report=73.6s`（`fallback`：`LLM 返回为空`）| 工件 `4/4` | 证据核验 **`12/12`**（`verified=true`）| Markdown `4,181` 字符。
+    - **S3（月度趋势与取消退款，`rpt_e5d6c7dc03f2`）**：`plan=19.0s`（**`llm`**）| `report=108.8s`（`fallback`：`LLM 返回为空`）| 工件 `4/4` | 证据核验 **`17/17`**（`verified=true`）| Markdown `5,633` 字符。
+  - **核心结论与新暴露根因**：
+    - 并发化后单步平均耗时由改造前 `75.5s`（2 步 `151.0s`）降至 **`18.4s ~ 27.2s`**（4 步总计 `73.6s ~ 108.8s`），12/12 工件成功且零 SQLite 读锁冲突，**42/42 声明数值全部核验通过（100.0%）**；`plan` 耗时由 `52.5s` 降至 `19.0s ~ 21.7s`。
+    - 借由新增 `fallback_reason` 首次定位到隐蔽根因：`Sage-S2.1-Flash` 在 `synthesize_report`（`max_tokens=1500`）均返回空内容（疑似推理 token 耗尽输出配额），S1 规划 JSON 在第 60 字符处截断；后续只需按需调高 `plan` / `synthesize` 的 `max_tokens`（或关闭推理模式）即可让 LLM 综合稳定产出。
+  - **浏览器实机复核（`ego-browser`）**：侧栏单行省略与 `amount` 去 `唯一`、看板自动刷新（`0.005s`）、本地时间格式、`删除看板` 边框按钮、右上角 Toast 无遮挡、报告空态文案及 `确定性兜底摘要` 徽章与回退原因展示全部通过截图核验。
 
 ### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
