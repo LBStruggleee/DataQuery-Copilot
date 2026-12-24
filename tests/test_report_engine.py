@@ -447,3 +447,45 @@ def test_execute_report_plan_concurrent_preserves_order_and_isolates_errors() ->
     assert artifacts[1].trace["error_code"] == "STEP_EXCEPTION"
     assert artifacts[2].sub_question == "第3步快查询"
     assert artifacts[2].error is None
+
+
+def test_report_max_tokens_env_overrides_and_length_truncation_reason(monkeypatch) -> None:
+    captured: list[int] = []
+
+    def _create(**kwargs):
+        captured.append(int(kwargs["max_tokens"]))
+        if len(captured) == 1:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content='["S1"]'))]
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content=""))]
+        )
+
+    fake_llm = SimpleNamespace(
+        model="fake-reasoning-model",
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+    )
+    monkeypatch.setenv("DQC_REPORT_PLAN_MAX_TOKENS", "2800")
+    monkeypatch.setenv("DQC_REPORT_SYNTH_MAX_TOKENS", "5000")
+
+    steps, plan_mode, plan_reason = plan_report_subquestions_with_meta(
+        "分析销售", "", llm_client=fake_llm
+    )
+    assert steps == ["S1"]
+    assert plan_mode == "llm"
+    assert plan_reason is None
+
+    art = ReportArtifact(
+        artifact_id="art_1",
+        sub_question="S1",
+        sql="SELECT 1 AS v",
+        columns=["v"],
+        rows=[{"v": 1}],
+        row_count=1,
+    )
+    doc = synthesize_report("分析销售", ["orders"], [art], llm_client=fake_llm)
+    assert doc.generation_mode == "fallback"
+    assert "max_tokens" in (doc.fallback_reason or "")
+    assert "截断" in (doc.fallback_reason or "")
+    assert captured == [2800, 5000]

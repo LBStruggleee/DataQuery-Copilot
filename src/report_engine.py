@@ -102,13 +102,24 @@ def _extract_json_payload(raw_text: str) -> Any:
         raise
 
 
+def _resolve_int_env(name: str, default: int, minimum: int) -> int:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, parsed)
+
+
 def _call_chat_completion(
     llm_client: Any,
     messages: list[dict[str, str]],
     temperature: float = 0.1,
     max_tokens: int = 1200,
 ) -> str:
-    """兼容 OpenAI SDK client 与项目内 LLMClient 包装对象。"""
+    """兼容 OpenAI SDK client 与项目内 LLMClient 包装对象，并显式识别长度截断。"""
     model = getattr(llm_client, "model", None) or "deepseek-chat"
     if hasattr(llm_client, "chat") and hasattr(llm_client.chat, "completions"):
         target = llm_client
@@ -122,7 +133,11 @@ def _call_chat_completion(
         temperature=temperature,
         max_tokens=max_tokens,
     )
-    return (response.choices[0].message.content or "").strip()
+    choice = response.choices[0]
+    content = (choice.message.content or "").strip()
+    if not content and getattr(choice, "finish_reason", None) == "length":
+        raise ValueError("LLM 输出达到 max_tokens 上限被截断（推理 token 耗尽配额）")
+    return content
 
 
 @dataclass
@@ -345,7 +360,7 @@ def plan_report_subquestions_with_meta(
         system_prompt = (
             "你是数据分析规划助手。根据用户问题和数据库表结构，"
             f"将问题拆解为 1 到 {cap} 个互不重复、可通过单条只读 SQL 回答的子问题。"
-            "只返回 JSON 字符串数组，不要输出任何额外说明或 Markdown。"
+            "请简短直接输出 JSON 字符串数组，不要进行长篇推理、不要输出额外说明或 Markdown。"
         )
         user_prompt = f"分析问题：{clean_q}\n\n表结构：\n{schema_text}"
         try:
@@ -356,7 +371,7 @@ def plan_report_subquestions_with_meta(
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.1,
-                max_tokens=600,
+                max_tokens=_resolve_int_env("DQC_REPORT_PLAN_MAX_TOKENS", 2400, 256),
             )
             payload = _extract_json_payload(raw)
             if isinstance(payload, list):
@@ -728,7 +743,7 @@ def synthesize_report(
                 "row_count": a.row_count,
                 "truncated": a.truncated,
                 "columns": a.columns,
-                "sample_rows": a.rows[:15],
+                "sample_rows": a.rows[:10],
                 "error": a.error,
             }
             for a in artifact_list
@@ -737,7 +752,7 @@ def synthesize_report(
             "你是严谨的数据分析报告撰写助手。必须严格基于提供的查询工件结果撰写报告："
             "1. 每个章节必须通过 artifact_ids 绑定证据工件，并在 summary 中用 [art_N] 标注引用；"
             "2. 严禁编造或推算工件中不存在的任何数字；"
-            "3. 只返回合法 JSON 对象："
+            "3. 请简洁直接返回合法 JSON 对象，不要长篇推理或输出 Markdown："
             '{"title": "...", "sections": [{"heading": "...", "summary": "...", '
             '"artifact_ids": ["art_1"], "key_metrics": [{"label": "...", "value": 123}]}]}'
         )
@@ -753,7 +768,7 @@ def synthesize_report(
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.1,
-                max_tokens=1500,
+                max_tokens=_resolve_int_env("DQC_REPORT_SYNTH_MAX_TOKENS", 4096, 512),
             )
             payload = _extract_json_payload(raw)
             if isinstance(payload, dict) and isinstance(payload.get("sections"), list):

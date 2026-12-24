@@ -30,6 +30,13 @@ _SYSTEM_TABLES = frozenset(
 _MAX_MULTI_SAMPLE_TABLES = 4
 _MAX_MULTI_SAMPLE_COLS = 60
 _LEADING_ZERO_CODE_RE = re.compile(r"0\d+")
+_DATE_PARSE_RE = re.compile(
+    r"^(?:"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{4}-\d{2}"
+    r"|\d{1,2}/\d{1,2}/\d{4}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r")$"
+)
 _DATE_SAMPLE_RE = re.compile(
     r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?|\d{4}-\d{2})$"
 )
@@ -49,6 +56,12 @@ def _has_leading_zero_code(series: pd.Series) -> bool:
     return False
 
 
+def _looks_like_date_series(non_null: pd.Series) -> bool:
+    """预检样本是否全部符合常见日期/时间格式，避免对普通文本调用 pd.to_datetime 触发回退警告。"""
+    samples = [str(v).strip() for v in non_null.iloc[:20].tolist()]
+    return bool(samples) and all(_DATE_PARSE_RE.fullmatch(text) for text in samples)
+
+
 def optimize_dataframe_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     """自动推断并优化 DataFrame 列类型（供 CLI 与 Web 上传共用）。
 
@@ -64,12 +77,17 @@ def optimize_dataframe_dtypes(df: pd.DataFrame) -> pd.DataFrame:
         if len(non_null) == 0:
             continue
 
-        # 尝试转日期
-        try:
-            df[col] = pd.to_datetime(df[col], errors="raise")
-            continue
-        except (ValueError, TypeError):
-            pass
+        # 仅在样本匹配日期格式时尝试转日期，并显式指定 format 消除 pandas 2.x 回退警告
+        if _looks_like_date_series(non_null):
+            try:
+                df[col] = pd.to_datetime(df[col], format="ISO8601", errors="raise")
+                continue
+            except (ValueError, TypeError):
+                try:
+                    df[col] = pd.to_datetime(df[col], format="mixed", errors="raise")
+                    continue
+                except (ValueError, TypeError):
+                    pass
 
         # 保留带前导零编号，不强转数值
         if _has_leading_zero_code(non_null):

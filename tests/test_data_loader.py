@@ -389,3 +389,26 @@ def test_get_schema_text_wide_table_tightens_samples(temp_db_path):
         assert first_col_line.count('"') == 8
     finally:
         loader.close()
+
+
+def test_optimize_dataframe_dtypes_zero_user_warnings():
+    """回归：普通文本、数字字符串和 ISO 日期列均不应触发 pandas to_datetime 格式回退警告。"""
+    import warnings
+
+    from src.data_loader import optimize_dataframe_dtypes
+
+    df = pd.DataFrame({
+        "name": ["电子产品", "服装鞋帽", "食品饮料"],
+        "code": ["00123", "00456", "00789"],
+        "amount": ["10.5", "20.0", "30.25"],
+        "dt": ["2026-01-01", "2026-01-02", "2026-01-03"],
+        "mixed_dt": ["2026-01-01 10:00:00", "2026-01-02", "2026-01-03T12:30:00"],
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        out = optimize_dataframe_dtypes(df.copy())
+    assert pd.api.types.is_datetime64_any_dtype(out["dt"])
+    assert pd.api.types.is_datetime64_any_dtype(out["mixed_dt"])
+    assert pd.api.types.is_numeric_dtype(out["amount"])
+    assert not pd.api.types.is_numeric_dtype(out["code"])
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]

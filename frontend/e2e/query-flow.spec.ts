@@ -7,23 +7,37 @@ const envelope = (data: unknown, requestId = "req_e2e", message = "ok") => ({
 });
 
 async function stubOverview(page: Page, datasets: Array<{ id: string; name: string }> = []) {
+  const dsList = datasets.map((d) => ({ ...d, table_name: d.id, rows: 5, created_at: "t" }));
   await page.route("**/api/v1/health", (route) => route.fulfill({
     json: envelope({ status: "ok", database_ready: true, llm_configured: true }),
   }));
   await page.route("**/api/v1/schema**", (route) => route.fulfill({
     json: envelope({ table_name: "orders", columns: [{ name: "category", type: "TEXT" }] }),
   }));
+  await page.route("**/api/v1/workspace/schema**", (route) => route.fulfill({
+    json: envelope({
+      tables: [{
+        dataset_id: "orders",
+        name: "电商订单样本（默认）",
+        table_name: "orders",
+        row_count: 100,
+        columns: [{ name: "category", type: "TEXT", is_unique: false, is_all_null: false }],
+      }],
+      relations: [],
+      glossary: [],
+    }),
+  }));
   await page.route("**/api/v1/quality**", (route) => route.fulfill({
     json: envelope({ table_name: "orders", total_rows: 100, total_columns: 2, missing_values: {}, duplicates: 0, column_types: {} }),
   }));
   await page.route("**/api/v1/datasets", (route) => route.fulfill({
-    json: envelope(datasets.map((d) => ({ ...d, table_name: d.id, rows: 5, created_at: "t" }))),
+    json: envelope(dsList),
   }));
 }
 
 /** 所有概览端点统一返回指定状态码（401/429 等）。 */
 async function stubOverviewStatus(page: Page, status: number, code: string, message: string) {
-  for (const path of ["health", "schema**", "quality**", "datasets"]) {
+  for (const path of ["health", "schema**", "workspace/schema**", "quality**", "datasets"]) {
     await page.route(`**/api/v1/${path}`, (route) => route.fulfill({
       status,
       json: { version: "v1", code, message, data: null, request_id: "req_err" },
@@ -134,7 +148,7 @@ test("429 时展示稍后重试引导（P1-22/P2-55）", async ({ page }) => {
 });
 
 test("网络错误单独提示（P1-22/P2-55）", async ({ page }) => {
-  for (const path of ["health", "schema**", "quality**", "datasets"]) {
+  for (const path of ["health", "schema**", "workspace/schema**", "quality**", "datasets"]) {
     await page.route(`**/api/v1/${path}`, (route) => route.abort("connectionrefused"));
   }
   await page.goto("/");
@@ -186,15 +200,38 @@ test("快速切换数据集，慢的旧概览响应不会覆盖新数据集（P1
     }
     await route.fulfill({ json: envelope({ table_name: ds === "ds_fast" ? "ds_fast_now" : "orders", columns: [] }, "req_fast") });
   });
+  await page.route("**/api/v1/workspace/schema**", async (route) => {
+    const ds = new URL(route.request().url()).searchParams.get("datasets");
+    if (ds === "ds_slow") {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await route.fulfill({
+        json: envelope({
+          tables: [{ dataset_id: "ds_slow", name: "慢数据集", table_name: "ds_slow_late", row_count: 5, columns: [] }],
+          relations: [],
+          glossary: [],
+        }, "req_slow"),
+      });
+      return;
+    }
+    const tableName = ds === "ds_fast" ? "ds_fast_now" : "orders";
+    const dsId = ds === "ds_fast" ? "ds_fast" : "orders";
+    await route.fulfill({
+      json: envelope({
+        tables: [{ dataset_id: dsId, name: dsId, table_name: tableName, row_count: 5, columns: [] }],
+        relations: [],
+        glossary: [],
+      }, "req_fast"),
+    });
+  });
   await page.goto("/");
-  await expect(page.getByText("orders")).toBeVisible();
+  await expect(page.getByText("orders").first()).toBeVisible();
 
   await page.getByLabel("切换数据集").selectOption("ds_slow");
   await page.getByLabel("切换数据集").selectOption("ds_fast");
-  await expect(page.getByText("ds_fast_now")).toBeVisible();
+  await expect(page.getByText("ds_fast_now").first()).toBeVisible();
 
   // 越过慢响应的返回时间点：被取消的旧请求不得把 ds_slow_late 写回界面
   await page.waitForTimeout(800);
   await expect(page.getByText("ds_slow_late")).toHaveCount(0);
-  await expect(page.getByText("ds_fast_now")).toBeVisible();
+  await expect(page.getByText("ds_fast_now").first()).toBeVisible();
 });

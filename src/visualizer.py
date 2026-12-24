@@ -170,17 +170,37 @@ class Visualizer:
         x_col = df.columns[0]
         y_cols = [c for c in df.columns[1:] if self._is_numeric(df[c])]
 
-        for y_col in y_cols:
-            ax.plot(df[x_col], df[y_col], marker="o", markersize=4, linewidth=2, label=y_col)
-
-        if len(df) > 12:
-            step = max(1, len(df) // 10)
-            indices = list(range(0, len(df), step))
-            if pd.api.types.is_datetime64_any_dtype(df[x_col]):
-                ax.set_xticks([df[x_col].iloc[i] for i in indices])
+        x_series = df[x_col]
+        if pd.api.types.is_datetime64_any_dtype(x_series):
+            non_null_dt = x_series.dropna()
+            has_time = bool(
+                len(non_null_dt) > 0
+                and (
+                    (non_null_dt.dt.hour != 0).any()
+                    or (non_null_dt.dt.minute != 0).any()
+                    or (non_null_dt.dt.second != 0).any()
+                )
+            )
+            dt_fmt = "%Y-%m-%d %H:%M" if has_time else "%Y-%m-%d"
+            x_labels = x_series.dt.strftime(dt_fmt).fillna("").tolist()
+            x_positions = list(range(len(x_labels)))
+            for y_col in y_cols:
+                ax.plot(x_positions, df[y_col], marker="o", markersize=4, linewidth=2, label=y_col)
+            if len(df) > 12:
+                step = max(1, len(df) // 10)
+                indices = list(range(0, len(df), step))
             else:
+                indices = x_positions
+            ax.set_xticks(indices)
+            ax.set_xticklabels([x_labels[i] for i in indices])
+        else:
+            for y_col in y_cols:
+                ax.plot(x_series, df[y_col], marker="o", markersize=4, linewidth=2, label=y_col)
+            if len(df) > 12:
+                step = max(1, len(df) // 10)
+                indices = list(range(0, len(df), step))
                 ax.set_xticks(indices)
-                ax.set_xticklabels([str(df[x_col].iloc[i]) for i in indices])
+                ax.set_xticklabels([str(x_series.iloc[i]) for i in indices])
 
         ax.set_title(title, fontsize=14, fontweight="medium", pad=15)
         ax.set_xlabel(x_col, fontsize=12)

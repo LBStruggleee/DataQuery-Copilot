@@ -201,3 +201,19 @@ def test_save_filename_generation(viz):
     assert "/" not in basename
     assert ":" not in basename
     assert "?" not in basename
+
+
+def test_line_chart_datetime_no_deprecation_warnings(viz):
+    """回归：datetime64 折线图格式化 X 轴标签后不应触发 NumPy/matplotlib 弃用警告"""
+    import warnings
+
+    df = pd.DataFrame({
+        "date": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-03"]),
+        "amount": [100, 200, 150],
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        path = viz.line_chart(df, "零警告折线图", save=True)
+    assert path is not None and os.path.exists(path)
+    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert not dep_warnings, f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"

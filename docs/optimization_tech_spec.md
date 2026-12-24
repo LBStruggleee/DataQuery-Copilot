@@ -92,6 +92,20 @@
     - 并发化后单步平均耗时由改造前 `75.5s`（2 步 `151.0s`）降至 **`18.4s ~ 27.2s`**（4 步总计 `73.6s ~ 108.8s`），12/12 工件成功且零 SQLite 读锁冲突，**42/42 声明数值全部核验通过（100.0%）**；`plan` 耗时由 `52.5s` 降至 `19.0s ~ 21.7s`。
     - 借由新增 `fallback_reason` 首次定位到隐蔽根因：`Sage-S2.1-Flash` 在 `synthesize_report`（`max_tokens=1500`）均返回空内容（疑似推理 token 耗尽输出配额），S1 规划 JSON 在第 60 字符处截断；后续只需按需调高 `plan` / `synthesize` 的 `max_tokens`（或关闭推理模式）即可让 LLM 综合稳定产出。
   - **浏览器实机复核（`ego-browser`）**：侧栏单行省略与 `amount` 去 `唯一`、看板自动刷新（`0.005s`）、本地时间格式、`删除看板` 边框按钮、右上角 Toast 无遮挡、报告空态文案及 `确定性兜底摘要` 徽章与回退原因展示全部通过截图核验。
+- **Round 8b（81 警告清零 + 前端依赖与 Playwright E2E 修复 + OPT-16 `max_tokens` 预算调优实测，`Sage-S2.1-Flash`）**：
+  - **后端 81 警告清零**：
+    - `src/data_loader.py`：`optimize_dataframe_dtypes` 新增日期样本预检 `_looks_like_date_series` 并显式使用 `format="ISO8601"` → `format="mixed"`，消除全部 `43` 条 pandas `UserWarning`。
+    - `src/visualizer.py`：`line_chart` 对 `datetime64` 列改为格式化字符串标签绘图（`%Y-%m-%d` / `%Y-%m-%d %H:%M`）并统一整数索引稀疏刻度，消除全部 `38` 条 matplotlib/NumPy `DeprecationWarning`。
+    - 全量复测：`python -m pytest tests/ -q` → **`425 passed in 331.95s`（`0 warnings`）**。
+  - **前端依赖与 Playwright E2E 全绿**：
+    - 执行 `npm ci --prefer-offline` 将本地 `node_modules` 对齐至 `package-lock.json`（`react@19.3.0`、`react-dom@19.3.0`）；`npm audit --omit=dev` → **`0 vulnerabilities`**；Vitest **`49 passed`**、`tsc` 与 `vite build`（`dist/assets/index-Cf2lhzrV.js` 294.63 kB）全过。
+    - 修复 `frontend/e2e/query-flow.spec.ts` 缺失的 `/api/v1/workspace/schema` mock 路由与 `orders` / `ds_fast_now` 严格模式选择器冲突；使用本机已装 `chromium_headless_shell-1243`（`rev 1248` 在线下载极慢）实测全部 3 个 spec 文件：**`14 passed (19.4s)`**。
+  - **OPT-16 `max_tokens` 调优后 3 场景真机复测**（`DQC_REPORT_PLAN_MAX_TOKENS=2400`、`DQC_REPORT_SYNTH_MAX_TOKENS=4096`，`_call_chat_completion` 显式捕获 `finish_reason="length"`）：
+    - 探测确认原因：原 `max_tokens=600` 时 `Sage-S2.1-Flash` 全部 600 token 被 `reasoning_tokens` 消耗（`content_len=0, finish_reason=length`）。
+    - **S1（品类销售与订单状态，`rpt_32996ce9cffb`）**：`plan=12.9s`（**`llm`**）| `report=50.4s`（**`llm`**）| 工件 `4/4` | 证据核验 `32/42`（截获 `357.88` 等 LLM 换算“万元”及跨行合计值）| Markdown `4,108` 字符。
+    - **S2（地区支付与高额订单，`rpt_2db99f0b7245`）**：`plan=25.7s`（**`llm`**）| `report=43.9s`（**`llm`**）| 工件 `4/4` | 证据核验 **`37/38`（97.4%）** | Markdown `4,092` 字符。
+    - **S3（月度趋势与取消退款，`rpt_e8b2b1632794`）**：`plan=14.0s`（**`llm`**）| `report=69.3s`（**`llm`**）| 工件 `4/4` | 证据核验 `30/40` | Markdown `6,711` 字符。
+    - 结论：**`plan_mode` 3/3 与 `generation_mode` 3/3 全部稳定切换为 `"llm"`（零回退）**，4 步报告端到端耗时进一步压至 **`43.9s ~ 69.3s`**；后续如欲降低 `verify_report_evidence` 误报，可按需增加“万元”单位换算与 `YYYY-MM` 日期片段过滤。
 
 ### 0.4 实测暴露的待加固项（Phase 2 已全部落地）
 
