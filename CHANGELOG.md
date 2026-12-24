@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+### 2026-12-24 · Phase 5–7 收口、OPT-16 加固、告警清零与 E2E 修复
+
+#### 新增
+
+- **Phase 5 语义与证据溯源（`OPT-12`~`OPT-14`）**：新增本地 SQLite Few-Shot 示例检索与持久化（`src/example_store.py`），升级数据集语义词表发布治理与 `api/datasets.py` 能力，在 `src/query_engine.py` / `src/llm_client.py` 与 `mcp_server/server.py` 补齐查询证据追踪（guard/probe/fanout/trace）。
+- **Phase 6 持久化看板与可追溯报告引擎（`OPT-15`~`OPT-16`）**：新增 SQLite Dashboard 持久化（`src/dashboard_store.py`）与多步骤可追溯分析报告引擎（`src/report_engine.py`），支持子问题拆解、有界并发取证（`DQC_REPORT_MAX_WORKERS`，默认 3）、确定性数字证据核验、Markdown 导出与单步故障隔离。
+- **Phase 7 连接器与离线评测（`OPT-17`~`OPT-18`）**：新增只读外部数据库连接器框架（`src/connectors.py`）及可选依赖配置（`pyproject.toml`）；新增报告结论一致性离线评测（`eval/report_eval.py`）与 Few-Shot 基准集（`eval/datasets/examples_bench.json`），扩展 `eval/run_eval.py` 支持对比评测。
+- **Wave 2 API 与前端工作台**：`api/main.py`、`api/models.py`、`api/services.py` 新增示例、追踪、Dashboard 与 Report 等 `/api/v1/*` 接口；前端新增 `DashboardPanel.tsx`、`ReportPanel.tsx`、`ResultsPanel.tsx` 证据追踪与 `apiV1` 类型/客户端封装，并补齐 `tests/test_phase5_6_api.py` 与 `frontend/src/components/wave2.test.tsx`。
+- **实测验收记录**：在 `docs/optimization_tech_spec.md` 记录 Round 7（`OPT-12` 真实 `Sage-S2.1-Flash`、`examples_bench.json` 对齐占比示例后 10/10 严格通过）、Round 8 / Round 8b 多场景报告实测（规划与综合 3/3 走 `llm` 模式、12/12 工件成功）。
+
+#### 变更与优化
+
+- **OPT-16 报告引擎加固与透明度提升**：支持 `DQC_REPORT_LLM_TIMEOUT`（默认 60s）、`DQC_REPORT_PLAN_MAX_TOKENS`（默认 2400）与 `DQC_REPORT_SYNTH_MAX_TOKENS`（默认 4096），显式捕获 `finish_reason="length"` 截断原因并暴露 `plan_mode` / `generation_mode` / `fallback_reason`；前端对应放宽 `REPORT_PLAN_TIMEOUT_MS=75s` 与 `REPORT_GENERATE_TIMEOUT_MS=240s`。
+- **`verify_report_evidence` 中文单位与日期过滤优化（`src/report_engine.py`）**：
+  - 支持 `万`/`万元`（×10,000）、`亿`/`亿元`（×100,000,000）及全角 `％` 识别与单位换算，仅在无单位纯整数时跳过小整数/年份，确保 `8.53万`/`5万` 等小额带单位声明同样受核验；
+  - 严格按单位缩放匹配（不回退原始值），并收紧 `0万`/`0亿` 的零容差与四舍五入下界，防止 `125万` vs `125,000`、`12.5万` vs `12.5` 与 `row_count=1` 引起的量级误放行；
+  - 修复 `_ISO_DATE_RE` 在中文紧邻边界下漏删导致 `-10`/`-12` 假阳性问题，并同步剥离中文年月区间（如 `2025年10月-12月`）与季度标记（`Q1`–`Q4`）。
+- **前端 UI/UX 细节打磨**：新增时间格式化工具 `frontend/src/utils/formatTime.ts`，修复对象型 trace 事件安全渲染、右上角 toast、描边危险按钮 `.ghost-danger-btn`、侧栏省略号与连续数值类型隐藏 `唯一` 标签、Dashboard 自动刷新及 Report 自动滚动/空态文案。
+- **文档与测试计数同步**：同步 `README.md`、`docs/v1_contract_proposal.md` 与 `docs/optimization_tech_spec.md` 的 Phase 5–7 能力说明及后端用例数（428）。
+
+#### 修复
+
+- **后端 81 条测试告警清零**：`src/data_loader.py` 增加 `_looks_like_date_series` 与显式 `ISO8601`/`mixed` 格式解析，消除 pandas `to_datetime` 推断告警；`src/visualizer.py` 对 `datetime64` 折线图采用字符串标签绘图，消除 matplotlib 日期弃用告警。
+- **Playwright E2E 与前端依赖修复**：同步 `frontend/node_modules` 至 `package-lock.json`（`react@19.3.0`），补齐 `frontend/e2e/query-flow.spec.ts` 中 `/api/v1/workspace/schema` stub 并修正严格模式选择器歧义；`eval/datasets/examples_bench.json` 对齐占比精度示例。
+
+#### 验证
+
+- 后端全量测试：`python -m pytest tests/ -q`（428 passed，0 warnings）；`tests/test_report_engine.py` 新增中文万/亿与全角 `％`、量级错误防护（含 `0万`/`0亿`）与贴合中文日期过滤 3 条回归用例。
+- 报告离线评测：`python -m eval.report_eval`（12/12，准确率 100.0%，幻觉率 0.0%，误报率 0.0%）。
+- 前端（前序提交 `4980941` 已实测通过）：Vitest 49 passed、`tsc` + `vite build` 通过、`npm audit --omit=dev` 0 漏洞、Playwright E2E 14 passed。
+
 ### 2026-10-12 · 收尾修复第2轮（fix(assessment)）
 
 #### 修复
