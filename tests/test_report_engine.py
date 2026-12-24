@@ -489,3 +489,126 @@ def test_report_max_tokens_env_overrides_and_length_truncation_reason(monkeypatc
     assert "max_tokens" in (doc.fallback_reason or "")
     assert "截断" in (doc.fallback_reason or "")
     assert captured == [2800, 5000]
+
+
+def test_verify_report_evidence_chinese_units_and_fullwidth_pct() -> None:
+    art = ReportArtifact(
+        artifact_id="art_1",
+        sub_question="核心金额与比例",
+        columns=["gmv_total", "gmv_east", "gmv_small", "gmv_q1", "gmv_yi", "ratio"],
+        rows=[
+            {
+                "gmv_total": 3578796,
+                "gmv_east": 849361.63,
+                "gmv_small": 85308.6,
+                "gmv_q1": 125000,
+                "gmv_yi": 125000000,
+                "ratio": 0.125,
+            }
+        ],
+        row_count=1,
+    )
+    doc = ReportDocument(
+        report_id="rpt_units_ok",
+        title="中文单位核验",
+        question="Q",
+        artifacts=[art],
+        sections=[
+            ReportSection(
+                section_id="sec_1",
+                heading="单位换算",
+                summary=(
+                    "总GMV为 357.88万元，华东 84.94万元，长尾渠道 8.53万元，"
+                    "Q1累计 12.5万 元，年度折算 1.25亿元，占比 12.5％ [art_1]。"
+                ),
+                artifact_ids=["art_1"],
+            )
+        ],
+    )
+    ev = verify_report_evidence(doc)
+    assert ev.verified is True
+    assert ev.total_claims == 6
+    assert ev.verified_claims == 6
+    assert ev.unverified_numbers == []
+
+
+def test_verify_report_evidence_rejects_unit_magnitude_errors() -> None:
+    art_main = ReportArtifact(
+        artifact_id="art_1",
+        sub_question="量级边界测试",
+        columns=["gmv", "other", "yi_base", "tiny_sales"],
+        rows=[
+            {
+                "gmv": 125000,
+                "other": 10000,
+                "yi_base": 12500000,
+                "tiny_sales": 500,
+            }
+        ],
+        row_count=3,
+    )
+    art_small = ReportArtifact(
+        artifact_id="art_2",
+        sub_question="未缩放小值测试",
+        columns=["raw_small"],
+        rows=[{"raw_small": 12.5}],
+        row_count=1,
+    )
+    doc = ReportDocument(
+        report_id="rpt_units_bad",
+        title="量级错误核验",
+        question="Q",
+        artifacts=[art_main, art_small],
+        sections=[
+            ReportSection(
+                section_id="sec_1",
+                heading="量级错误",
+                summary="累计GMV 125万元，小额 5万元，年度 1.25亿元，零额 0万元 [art_1]。",
+                artifact_ids=["art_1"],
+            ),
+            ReportSection(
+                section_id="sec_2",
+                heading="未缩放误判防护",
+                summary="某单项 12.5万元，零额 0亿元 [art_2]。",
+                artifact_ids=["art_2"],
+            ),
+        ],
+    )
+    ev = verify_report_evidence(doc)
+    assert ev.verified is False
+    assert ev.total_claims == 6
+    assert ev.verified_claims == 0
+    assert ev.unverified_numbers == ["125万", "5万", "1.25亿", "0万", "12.5万", "0亿"]
+
+
+def test_verify_report_evidence_strips_cjk_adjacent_dates_and_quarters() -> None:
+    art = ReportArtifact(
+        artifact_id="art_1",
+        sub_question="日期区间GMV",
+        columns=["gmv"],
+        rows=[{"gmv": 3578796}],
+        row_count=1,
+    )
+    doc = ReportDocument(
+        report_id="rpt_dates_ok",
+        title="日期过滤核验",
+        question="Q",
+        artifacts=[art],
+        sections=[
+            ReportSection(
+                section_id="sec_1",
+                heading="周期汇总",
+                summary=(
+                    "截至2025-10至2025-12以及2025年10月-12月、2026年Q1"
+                    "共实现GMV 357.88万元 [art_1]。"
+                ),
+                artifact_ids=["art_1"],
+            )
+        ],
+    )
+    ev = verify_report_evidence(doc)
+    assert ev.verified is True
+    assert ev.total_claims == 1
+    assert ev.verified_claims == 1
+    assert ev.unverified_numbers == []
+

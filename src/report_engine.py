@@ -29,13 +29,20 @@ logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _SCHEMA_COL_RE = re.compile(r"^\s*-\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE)
-_ISO_DATE_RE = re.compile(r"\b\d{4}[-/]\d{1,2}(?:[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?)?\b")
+_ISO_DATE_RE = re.compile(
+    r"(?<!\d)\d{4}[-/]\d{1,2}(?:[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?)?(?!\d)"
+)
+_CN_DATE_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?"
+    r"(?:\s*[-~～至到]\s*(?:(?:19|20)\d{2}\s*年\s*)?\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?"
+)
+_QUARTER_RE = re.compile(r"(?<![A-Za-z0-9])Q[1-4](?![A-Za-z0-9])", re.IGNORECASE)
 _CITATION_ID_RE = re.compile(r"\b(?:art|sec|rpt|wdg)_\d+\b", re.IGNORECASE)
 _NUMBER_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?(?![A-Za-z_])"
+    r"(?<![A-Za-z0-9_])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*(%|％|万|亿))?(?![A-Za-z0-9_])"
 )
 _LIST_PREFIX_RE = re.compile(r"(?m)^\s*\d+[.、)]\s+")
-_NUMERIC_STR_RE = re.compile(r"^[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$")
+_NUMERIC_STR_RE = re.compile(r"^[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[%％]?$")
 
 _TIME_COL_HINTS = ("date", "time", "month", "year", "day", "week", "quarter", "dt")
 _DIM_COL_HINTS = ("category", "region", "city", "channel", "status", "type", "segment", "product", "brand")
@@ -532,7 +539,7 @@ def _parse_numeric_value(val: Any) -> float | None:
         text = val.strip()
         if not text or not _NUMERIC_STR_RE.fullmatch(text):
             return None
-        is_pct = text.endswith("%")
+        is_pct = text.endswith(("%", "％"))
         raw = text[:-1] if is_pct else text
         try:
             fval = float(raw.replace(",", ""))
@@ -555,17 +562,20 @@ def _collect_artifact_numbers(artifacts: Sequence[ReportArtifact]) -> list[float
     return numbers
 
 
-def _extract_numeric_claims(summary: str) -> list[tuple[str, float, bool]]:
-    """从章节摘要提取需要核验的数字声明 (原始词元, 数值, 是否百分比)。"""
+def _extract_numeric_claims(summary: str) -> list[tuple[str, float, str]]:
+    """从章节摘要提取需要核验的数字声明 (原始词元, 数值, 归一化单位)。"""
     cleaned = _CITATION_ID_RE.sub(" ", summary or "")
     cleaned = _ISO_DATE_RE.sub(" ", cleaned)
+    cleaned = _CN_DATE_RE.sub(" ", cleaned)
+    cleaned = _QUARTER_RE.sub(" ", cleaned)
     cleaned = _LIST_PREFIX_RE.sub("", cleaned)
 
-    claims: list[tuple[str, float, bool]] = []
+    claims: list[tuple[str, float, str]] = []
     for match in _NUMBER_TOKEN_RE.finditer(cleaned):
-        token = match.group(0)
-        is_pct = token.endswith("%")
-        raw_num = token[:-1] if is_pct else token
+        raw_num = match.group(1)
+        raw_unit = match.group(2) or ""
+        unit = "%" if raw_unit == "％" else raw_unit
+        token = f"{raw_num}{raw_unit}"
         has_decimal = "." in raw_num
         has_comma = "," in raw_num
         try:
@@ -575,25 +585,39 @@ def _extract_numeric_claims(summary: str) -> list[tuple[str, float, bool]]:
         if math.isnan(val) or math.isinf(val):
             continue
 
-        # 跳过平凡小整数、年份区间（非小数、非千分位、非百分比）
-        if not is_pct and not has_decimal and not has_comma:
+        # 跳过平凡小整数、年份区间（仅限无单位、非小数、非千分位）
+        if not unit and not has_decimal and not has_comma:
             if abs(val) < 10:
                 continue
             if val.is_integer() and 1900 <= val <= 2100:
                 continue
 
-        claims.append((token, val, is_pct))
+        claims.append((token, val, unit))
     return claims
 
 
-def _matches_candidate(claim_val: float, is_pct: bool, candidates: Sequence[float]) -> bool:
+def _matches_candidate(claim_val: float, unit: str, candidates: Sequence[float]) -> bool:
+    min_scaled_for_decimals = (10.0, 1.0, 0.1)
     for cand in candidates:
-        targets = (cand, cand * 100.0) if is_pct else (cand,)
+        if unit == "万":
+            targets = (cand / 10_000.0,)
+        elif unit == "亿":
+            targets = (cand / 100_000_000.0,)
+        elif unit == "%":
+            targets = (cand, cand * 100.0)
+        else:
+            targets = (cand,)
         for target in targets:
+            if unit in ("万", "亿") and claim_val == 0.0:
+                if abs(target) <= 1e-9:
+                    return True
+                continue
             tol = max(1e-4, 1e-4 * abs(target))
             if abs(claim_val - target) <= tol:
                 return True
             for decimals in (0, 1, 2):
+                if unit in ("万", "亿") and abs(target) < min_scaled_for_decimals[decimals]:
+                    continue
                 if abs(claim_val - round(target, decimals)) <= 1e-6:
                     return True
     return False
@@ -619,9 +643,9 @@ def verify_report_evidence(document: ReportDocument) -> EvidenceCheckResult:
 
         candidates = _collect_artifact_numbers(bound_artifacts)
         claims = _extract_numeric_claims(section.summary)
-        for token, val, is_pct in claims:
+        for token, val, unit in claims:
             total_claims += 1
-            if bound_artifacts and _matches_candidate(val, is_pct, candidates):
+            if bound_artifacts and _matches_candidate(val, unit, candidates):
                 verified_claims += 1
             else:
                 if token not in seen_unverified:
