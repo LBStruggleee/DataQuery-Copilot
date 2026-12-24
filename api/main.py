@@ -968,12 +968,17 @@ def create_app() -> FastAPI:
         try:
             pairs = resolve_tables(service.db_path, payload.datasets, single_dataset=payload.dataset)
             ensure_quota_available(service.db_path, key_hash)
-            sub_questions = service.plan_report(question, pairs)
+            sub_questions, plan_mode, fallback_reason = service.plan_report_with_meta(question, pairs)
             charge_quota(service.db_path, key_hash)
             return _envelope(
                 "OK",
                 "ok",
-                {"question": question, "sub_questions": sub_questions},
+                {
+                    "question": question,
+                    "sub_questions": sub_questions,
+                    "plan_mode": plan_mode,
+                    "fallback_reason": fallback_reason,
+                },
                 request_id,
             )
         except APIError as error:

@@ -9,10 +9,12 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import sqlite3
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -247,6 +249,8 @@ class ReportDocument:
     sections: list[ReportSection] = field(default_factory=list)
     artifacts: list[ReportArtifact] = field(default_factory=list)
     evidence_check: EvidenceCheckResult = field(default_factory=EvidenceCheckResult)
+    generation_mode: str = "fallback"
+    fallback_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -259,10 +263,15 @@ class ReportDocument:
             "sections": [s.to_dict() for s in self.sections],
             "artifacts": [a.to_dict() for a in self.artifacts],
             "evidence_check": self.evidence_check.to_dict(),
+            "generation_mode": self.generation_mode,
+            "fallback_reason": self.fallback_reason,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReportDocument:
+        raw_mode = str(data.get("generation_mode") or "fallback")
+        generation_mode = raw_mode if raw_mode in ("llm", "fallback") else "fallback"
+        raw_reason = data.get("fallback_reason")
         return cls(
             report_id=str(data.get("report_id", "")),
             revision=int(data.get("revision", 1)),
@@ -273,6 +282,8 @@ class ReportDocument:
             sections=[ReportSection.from_dict(s) for s in data.get("sections", [])],
             artifacts=[ReportArtifact.from_dict(a) for a in data.get("artifacts", [])],
             evidence_check=EvidenceCheckResult.from_dict(data.get("evidence_check", {})),
+            generation_mode=generation_mode,
+            fallback_reason=None if raw_reason is None else str(raw_reason),
         )
 
 
@@ -317,18 +328,19 @@ def _fallback_decompose(question: str, schema_text: str, cap: int) -> list[str]:
     return list(dict.fromkeys(steps))[:cap]
 
 
-def plan_report_subquestions(
+def plan_report_subquestions_with_meta(
     question: str,
     schema_text: str,
     llm_client: Any = None,
     max_steps: int = 4,
-) -> list[str]:
-    """将复杂分析问题拆解为 1~5 个可独立取证的子问题。"""
+) -> tuple[list[str], str, str | None]:
+    """将复杂分析问题拆解为 1~5 个子问题，并显式返回规划模式与回退原因。"""
     cap = max(1, min(5, int(max_steps)))
     clean_q = (question or "").strip()
     if not clean_q:
         raise ValueError("分析问题不能为空")
 
+    fallback_reason: str | None = None
     if llm_client is not None:
         system_prompt = (
             "你是数据分析规划助手。根据用户问题和数据库表结构，"
@@ -355,98 +367,144 @@ def plan_report_subquestions(
                 ]
                 deduped = list(dict.fromkeys(cleaned))[:cap]
                 if deduped:
-                    return deduped
+                    return deduped, "llm", None
+            fallback_reason = "LLM 规划输出未包含有效子问题列表"
         except Exception as exc:  # noqa: BLE001 - LLM 失败时安全回退到确定性拆解
             logger.warning("报告子问题 LLM 规划失败，回退到确定性拆解: %s", exc)
+            fallback_reason = str(exc)[:200] or exc.__class__.__name__
+    else:
+        fallback_reason = "未配置 LLM 客户端"
 
-    return _fallback_decompose(clean_q, schema_text, cap)
+    return _fallback_decompose(clean_q, schema_text, cap), "fallback", fallback_reason
+
+
+def plan_report_subquestions(
+    question: str,
+    schema_text: str,
+    llm_client: Any = None,
+    max_steps: int = 4,
+) -> list[str]:
+    """将复杂分析问题拆解为 1~5 个可独立取证的子问题（兼容旧签名）。"""
+    steps, _, _ = plan_report_subquestions_with_meta(
+        question, schema_text, llm_client=llm_client, max_steps=max_steps
+    )
+    return steps
+
+
+def _resolve_report_max_workers(explicit: int | None) -> int:
+    if explicit is not None:
+        return max(1, min(5, int(explicit)))
+    raw = os.getenv("DQC_REPORT_MAX_WORKERS", "3")
+    try:
+        parsed = int(raw)
+    except ValueError:
+        parsed = 3
+    return max(1, min(5, parsed))
+
+
+def _execute_single_step(
+    idx: int,
+    raw_q: str,
+    engine_factory: Callable[[], Any],
+    max_rows: int,
+) -> ReportArtifact:
+    sub_q = str(raw_q).strip()
+    artifact_id = f"art_{idx}"
+    try:
+        engine = engine_factory()
+        if hasattr(engine, "__enter__") and hasattr(engine, "__exit__"):
+            with engine as active_engine:
+                res = active_engine.ask(sub_q)
+        else:
+            try:
+                res = engine.ask(sub_q)
+            finally:
+                if hasattr(engine, "close"):
+                    engine.close()
+
+        data = res.get("data")
+        sql_text = str(res.get("sql") or "")
+        exec_time = float(res.get("execution_time") or 0.0)
+        tables_used = [str(t) for t in (res.get("tables_used") or [])]
+        error = None if res.get("error") is None else str(res.get("error"))
+        reported_row_count = int(res.get("row_count") or 0)
+
+        if isinstance(data, pd.DataFrame):
+            columns = [str(c) for c in data.columns]
+            truncated = bool(len(data) > max_rows or res.get("truncated", False))
+            clipped = data.head(max_rows)
+            rows = [
+                {str(c): _to_json_scalar(v) for c, v in rec.items()}
+                for rec in clipped.to_dict(orient="records")
+            ]
+            row_count = max(reported_row_count, len(data))
+            chart_hint = Visualizer.detect_chart_type(clipped)
+        else:
+            columns = []
+            rows = []
+            row_count = reported_row_count
+            truncated = bool(res.get("truncated", False))
+            chart_hint = "table"
+
+        trace = {
+            "valid": bool(res.get("valid", error is None)),
+            "error_code": res.get("error_code"),
+            "retries": int(res.get("retries", 0) or 0),
+            "from_cache": bool(res.get("from_cache", False)),
+            "probed": bool(res.get("probed", False)),
+            "fanout_warning": res.get("fanout_warning"),
+        }
+        return ReportArtifact(
+            artifact_id=artifact_id,
+            sub_question=sub_q,
+            sql=sql_text,
+            columns=columns,
+            rows=rows,
+            row_count=row_count,
+            truncated=truncated,
+            chart_hint=chart_hint,
+            execution_time=exec_time,
+            tables_used=tables_used,
+            error=error,
+            trace=trace,
+        )
+    except Exception as exc:  # noqa: BLE001 - 单步失败需隔离以保障部分报告完成
+        logger.warning("报告步骤 %s 执行失败: %s", artifact_id, exc)
+        return ReportArtifact(
+            artifact_id=artifact_id,
+            sub_question=sub_q,
+            error=str(exc),
+            trace={"valid": False, "error_code": "STEP_EXCEPTION"},
+        )
 
 
 def execute_report_plan(
     sub_questions: Sequence[str],
     engine_factory: Callable[[], Any],
     max_rows: int = 100,
+    max_workers: int | None = None,
 ) -> list[ReportArtifact]:
-    """顺序执行子问题计划并收集可追溯证据工件（单步失败不中断整体）。"""
+    """执行子问题计划并按 art_1..art_N 严格保序收集工件（支持有界并发与单步故障隔离）。"""
     if max_rows < 1:
         raise ValueError(f"max_rows 必须为正整数，当前为: {max_rows}")
 
-    artifacts: list[ReportArtifact] = []
-    for idx, raw_q in enumerate(sub_questions, start=1):
-        sub_q = str(raw_q).strip()
-        artifact_id = f"art_{idx}"
-        try:
-            engine = engine_factory()
-            if hasattr(engine, "__enter__") and hasattr(engine, "__exit__"):
-                with engine as active_engine:
-                    res = active_engine.ask(sub_q)
-            else:
-                try:
-                    res = engine.ask(sub_q)
-                finally:
-                    if hasattr(engine, "close"):
-                        engine.close()
+    steps = list(sub_questions)
+    if not steps:
+        return []
 
-            data = res.get("data")
-            sql_text = str(res.get("sql") or "")
-            exec_time = float(res.get("execution_time") or 0.0)
-            tables_used = [str(t) for t in (res.get("tables_used") or [])]
-            error = None if res.get("error") is None else str(res.get("error"))
-            reported_row_count = int(res.get("row_count") or 0)
+    workers = _resolve_report_max_workers(max_workers)
+    if workers <= 1 or len(steps) <= 1:
+        return [
+            _execute_single_step(idx, raw_q, engine_factory, max_rows)
+            for idx, raw_q in enumerate(steps, start=1)
+        ]
 
-            if isinstance(data, pd.DataFrame):
-                columns = [str(c) for c in data.columns]
-                truncated = bool(len(data) > max_rows or res.get("truncated", False))
-                clipped = data.head(max_rows)
-                rows = [
-                    {str(c): _to_json_scalar(v) for c, v in rec.items()}
-                    for rec in clipped.to_dict(orient="records")
-                ]
-                row_count = max(reported_row_count, len(data))
-                chart_hint = Visualizer.detect_chart_type(clipped)
-            else:
-                columns = []
-                rows = []
-                row_count = reported_row_count
-                truncated = bool(res.get("truncated", False))
-                chart_hint = "table"
-
-            trace = {
-                "valid": bool(res.get("valid", error is None)),
-                "error_code": res.get("error_code"),
-                "retries": int(res.get("retries", 0) or 0),
-                "from_cache": bool(res.get("from_cache", False)),
-                "probed": bool(res.get("probed", False)),
-                "fanout_warning": res.get("fanout_warning"),
-            }
-            artifacts.append(
-                ReportArtifact(
-                    artifact_id=artifact_id,
-                    sub_question=sub_q,
-                    sql=sql_text,
-                    columns=columns,
-                    rows=rows,
-                    row_count=row_count,
-                    truncated=truncated,
-                    chart_hint=chart_hint,
-                    execution_time=exec_time,
-                    tables_used=tables_used,
-                    error=error,
-                    trace=trace,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - 单步失败需隔离以保障部分报告完成
-            logger.warning("报告步骤 %s 执行失败: %s", artifact_id, exc)
-            artifacts.append(
-                ReportArtifact(
-                    artifact_id=artifact_id,
-                    sub_question=sub_q,
-                    error=str(exc),
-                    trace={"valid": False, "error_code": "STEP_EXCEPTION"},
-                )
-            )
-
-    return artifacts
+    with ThreadPoolExecutor(max_workers=min(workers, len(steps))) as executor:
+        futures = [
+            executor.submit(_execute_single_step, idx, raw_q, engine_factory, max_rows)
+            for idx, raw_q in enumerate(steps, start=1)
+        ]
+        return [future.result() for future in futures]
 
 
 def _parse_numeric_value(val: Any) -> float | None:
@@ -658,6 +716,8 @@ def synthesize_report(
     artifact_list = list(artifacts)
     valid_ids = {a.artifact_id for a in artifact_list}
     sections: list[ReportSection] | None = None
+    generation_mode = "fallback"
+    fallback_reason: str | None = None
 
     if llm_client is not None and artifact_list:
         compact_artifacts = [
@@ -717,11 +777,19 @@ def synthesize_report(
                     )
                 if parsed_sections:
                     sections = parsed_sections
+                    generation_mode = "llm"
                     if title is None and payload.get("title"):
                         resolved_title = str(payload["title"]).strip()[:120]
+            if sections is None:
+                fallback_reason = "LLM 综合输出未包含有效章节结构"
         except Exception as exc:  # noqa: BLE001 - LLM 失败时安全回退到确定性综合
             logger.warning("报告 LLM 综合失败，回退到确定性综合: %s", exc)
             sections = None
+            fallback_reason = str(exc)[:200] or exc.__class__.__name__
+    elif llm_client is None:
+        fallback_reason = "未配置 LLM 客户端"
+    else:
+        fallback_reason = "无可用查询证据工件"
 
     if sections is None:
         sections = _build_deterministic_sections(artifact_list)
@@ -735,6 +803,8 @@ def synthesize_report(
         created_at=_now_iso(),
         sections=sections,
         artifacts=artifact_list,
+        generation_mode=generation_mode,
+        fallback_reason=None if generation_mode == "llm" else fallback_reason,
     )
     document.evidence_check = verify_report_evidence(document)
     return document
@@ -775,6 +845,10 @@ def _render_artifact_md(art: ReportArtifact, preview_limit: int = 20) -> list[st
 
 def render_report_markdown(document: ReportDocument) -> str:
     """将结构化报告渲染为可导出的 Markdown 文档。"""
+    mode_label = "LLM 综合" if document.generation_mode == "llm" else "确定性兜底摘要"
+    mode_line = f"- **生成模式**：{mode_label}"
+    if document.generation_mode != "llm" and document.fallback_reason:
+        mode_line += f"（原因：{document.fallback_reason}）"
     lines: list[str] = [
         f"# {document.title}",
         "",
@@ -782,6 +856,7 @@ def render_report_markdown(document: ReportDocument) -> str:
         f"- **分析问题**：{document.question}",
         f"- **数据集**：{', '.join(document.dataset_ids) if document.dataset_ids else '无'}",
         f"- **生成时间**：{document.created_at}",
+        mode_line,
         "",
     ]
 

@@ -32,6 +32,13 @@ const fallbackColumns = [
   ["order_status", "TEXT"],
 ];
 
+const continuousNumericTypes = new Set(["REAL", "FLOAT", "DOUBLE", "NUMERIC", "DECIMAL"]);
+
+function shouldShowUniqueBadge(column: { type: string; is_unique?: boolean }): boolean {
+  if (!column.is_unique) return false;
+  return !continuousNumericTypes.has(column.type.trim().toUpperCase());
+}
+
 export function Sidebar({
   api,
   history,
@@ -207,7 +214,9 @@ export function Sidebar({
         <div className="dataset-card">
           <div className="dataset-card__icon"><DatabaseIcon /></div>
           <div className="dataset-card__copy">
-            <strong>{selectedDatasetIds.length > 1 ? `已选 ${selectedDatasetIds.length} 张关联表` : (datasetNameMap.get(primaryDatasetId) ?? "电商订单样本")}</strong>
+            <strong title={selectedDatasetIds.length > 1 ? `已选 ${selectedDatasetIds.length} 张关联表` : (datasetNameMap.get(primaryDatasetId) ?? "电商订单样本")}>
+              {selectedDatasetIds.length > 1 ? `已选 ${selectedDatasetIds.length} 张关联表` : (datasetNameMap.get(primaryDatasetId) ?? "电商订单样本")}
+            </strong>
             <span>{workspaceTables.map((t) => t.table_name).join(", ")}</span>
           </div>
           <span className="dataset-card__meta">{selectedDatasetIds.length > 1 ? "JOIN" : "SQLite"}</span>
@@ -299,7 +308,7 @@ export function Sidebar({
                   <span className={`column-glyph column-glyph--${column.type.toLowerCase()}`} />
                   <span className="column-name-wrap">
                     {column.name}
-                    {column.is_unique && <em className="col-badge">唯一</em>}
+                    {shouldShowUniqueBadge(column) && <em className="col-badge">唯一</em>}
                     {column.is_all_null && <em className="col-badge is-warn">全空</em>}
                   </span>
                   <code>{column.type}</code>

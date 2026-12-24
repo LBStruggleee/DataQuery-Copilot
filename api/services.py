@@ -17,7 +17,7 @@ from src.query_engine import QueryEngine
 from src.relation_inferrer import infer_table_relations
 from src.report_engine import (
     execute_report_plan,
-    plan_report_subquestions,
+    plan_report_subquestions_with_meta,
     save_report,
     synthesize_report,
 )
@@ -107,13 +107,22 @@ class DataQueryService:
             conn.close()
 
     @staticmethod
-    def _build_optional_llm_client() -> LLMClient | None:
+    def _resolve_report_llm_timeout() -> float:
+        raw = os.getenv("DQC_REPORT_LLM_TIMEOUT", "60.0")
+        try:
+            value = float(raw)
+        except ValueError:
+            return 60.0
+        return value if value > 0 else 60.0
+
+    @staticmethod
+    def _build_optional_llm_client(timeout: float | None = None) -> LLMClient | None:
         """仅在已配置真实 API Key 时构造 LLMClient，否则返回 None 走确定性回退。"""
         api_key = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
         if not api_key or api_key == "your_api_key_here":
             return None
         try:
-            return LLMClient()
+            return LLMClient(timeout=timeout) if timeout is not None else LLMClient()
         except Exception:
             return None
 
@@ -270,11 +279,18 @@ class DataQueryService:
         except Exception:
             return ""
 
+    def plan_report_with_meta(
+        self, question: str, pairs: list[tuple[str, str]]
+    ) -> tuple[list[str], str, str | None]:
+        """规划分析报告子问题并返回规划模式（llm/fallback）与回退原因。"""
+        schema_text = self._build_schema_text_for_pairs(pairs)
+        llm_client = self._build_optional_llm_client(timeout=self._resolve_report_llm_timeout())
+        return plan_report_subquestions_with_meta(question, schema_text, llm_client=llm_client)
+
     def plan_report(self, question: str, pairs: list[tuple[str, str]]) -> list[str]:
         """规划分析报告子问题（优先 LLM，缺失密钥或失败自动回退确定性拆解）。"""
-        schema_text = self._build_schema_text_for_pairs(pairs)
-        llm_client = self._build_optional_llm_client()
-        return plan_report_subquestions(question, schema_text, llm_client=llm_client)
+        steps, _, _ = self.plan_report_with_meta(question, pairs)
+        return steps
 
     def generate_report(
         self,
@@ -326,7 +342,7 @@ class DataQueryService:
             return QueryEngine(**engine_kwargs)
 
         artifacts = execute_report_plan(cleaned_steps, _engine_factory, max_rows=V1_MAX_ROWS)
-        llm_client = self._build_optional_llm_client()
+        llm_client = self._build_optional_llm_client(timeout=self._resolve_report_llm_timeout())
         document = synthesize_report(
             question=question,
             dataset_ids=dataset_ids,

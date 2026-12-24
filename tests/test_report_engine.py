@@ -20,6 +20,7 @@ from src.report_engine import (
     init_report_tables,
     list_reports,
     plan_report_subquestions,
+    plan_report_subquestions_with_meta,
     render_report_markdown,
     save_report,
     synthesize_report,
@@ -328,3 +329,121 @@ def test_synthesize_render_and_persistence(tmp_path: Path) -> None:
     assert loaded is not None
     assert loaded.to_dict() == det_doc.to_dict()
     assert get_report(db_path, "rpt_missing") is None
+
+
+def test_plan_and_synthesize_mode_metadata_and_legacy_from_dict() -> None:
+    llm_ok = _make_fake_llm('["子问题 A", "子问题 B"]')
+    steps, mode, reason = plan_report_subquestions_with_meta("分析销售", "", llm_client=llm_ok)
+    assert steps == ["子问题 A", "子问题 B"]
+    assert mode == "llm"
+    assert reason is None
+
+    steps_no_llm, mode_no_llm, reason_no_llm = plan_report_subquestions_with_meta(
+        "分析销售", "- category (TEXT)\n- order_date (TEXT)", llm_client=None, max_steps=3
+    )
+    assert len(steps_no_llm) == 3
+    assert mode_no_llm == "fallback"
+    assert reason_no_llm == "未配置 LLM 客户端"
+
+    def _boom(**_kwargs):
+        raise TimeoutError("request timed out")
+
+    llm_fail = SimpleNamespace(
+        model="fake-model",
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_boom)),
+    )
+    steps_err, mode_err, reason_err = plan_report_subquestions_with_meta(
+        "分析销售", "", llm_client=llm_fail, max_steps=2
+    )
+    assert len(steps_err) == 2
+    assert mode_err == "fallback"
+    assert "timed out" in (reason_err or "")
+
+    art = ReportArtifact(
+        artifact_id="art_1",
+        sub_question="各品类销售额",
+        sql="SELECT category, SUM(amount) AS total FROM sales GROUP BY category",
+        columns=["category", "total"],
+        rows=[{"category": "Electronics", "total": 100.0}],
+        row_count=1,
+    )
+    det_doc = synthesize_report("分析销售", ["orders"], [art], llm_client=None)
+    assert det_doc.generation_mode == "fallback"
+    assert det_doc.fallback_reason == "未配置 LLM 客户端"
+    assert "确定性兜底摘要" in render_report_markdown(det_doc)
+
+    llm_synth = _make_fake_llm(
+        json.dumps(
+            {
+                "title": "LLM 综合报告",
+                "sections": [
+                    {
+                        "heading": "核心表现",
+                        "summary": "Electronics 达 100.0 元 [art_1]。",
+                        "artifact_ids": ["art_1"],
+                        "key_metrics": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    )
+    llm_doc = synthesize_report("分析销售", ["orders"], [art], llm_client=llm_synth)
+    assert llm_doc.generation_mode == "llm"
+    assert llm_doc.fallback_reason is None
+    assert "LLM 综合" in render_report_markdown(llm_doc)
+
+    # Legacy JSON without generation_mode/fallback_reason loads safely
+    legacy = ReportDocument.from_dict(
+        {
+            "report_id": "rpt_legacy",
+            "title": "旧报告",
+            "question": "Q",
+            "dataset_ids": ["orders"],
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "sections": [],
+            "artifacts": [],
+            "evidence_check": {},
+        }
+    )
+    assert legacy.generation_mode == "fallback"
+    assert legacy.fallback_reason is None
+
+
+def test_execute_report_plan_concurrent_preserves_order_and_isolates_errors() -> None:
+    import time
+
+    class _SlowEngine:
+        def ask(self, question: str):
+            if "第1步" in question:
+                time.sleep(0.08)
+            elif "第2步" in question:
+                raise RuntimeError("boom on step 2")
+            else:
+                time.sleep(0.01)
+            return {
+                "question": question,
+                "sql": f"SELECT '{question}' AS q",
+                "data": pd.DataFrame({"q": [question]}),
+                "row_count": 1,
+                "execution_time": 0.01,
+                "valid": True,
+                "error": None,
+            }
+
+        def close(self) -> None:
+            return None
+
+    artifacts = execute_report_plan(
+        ["第1步慢查询", "第2步异常", "第3步快查询"],
+        _SlowEngine,
+        max_rows=10,
+        max_workers=3,
+    )
+    assert [a.artifact_id for a in artifacts] == ["art_1", "art_2", "art_3"]
+    assert artifacts[0].sub_question == "第1步慢查询"
+    assert artifacts[0].error is None
+    assert artifacts[1].error == "boom on step 2"
+    assert artifacts[1].trace["error_code"] == "STEP_EXCEPTION"
+    assert artifacts[2].sub_question == "第3步快查询"
+    assert artifacts[2].error is None

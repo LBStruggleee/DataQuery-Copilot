@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  REPORT_GENERATE_TIMEOUT_MS,
+  REPORT_PLAN_TIMEOUT_MS,
   V1ApiError,
   addDashboardWidgetLive,
   buildQueryBody,
@@ -432,5 +434,10 @@ describe("Wave 2 client: trace, examples, dashboards, reports", () => {
     await getReportLive("rep_1");
     const md = await getReportMarkdownLive("rep_1");
     expect(md.data.markdown).toBe("# 报告");
+  });
+
+  it("report 超时阈值独立放宽（高于普通查询 30s）", () => {
+    expect(REPORT_PLAN_TIMEOUT_MS).toBeGreaterThan(30_000);
+    expect(REPORT_GENERATE_TIMEOUT_MS).toBeGreaterThan(REPORT_PLAN_TIMEOUT_MS);
   });
 });

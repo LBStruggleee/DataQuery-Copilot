@@ -431,6 +431,7 @@ def test_reports_api_plan_create_list_get_markdown_and_quota(
         plan_data = plan_resp.json()["data"]
         assert plan_data["question"] == "分析各品类销售情况"
         assert len(plan_data["sub_questions"]) >= 1
+        assert plan_data["plan_mode"] in ("llm", "fallback")
 
         create_resp = client.post(
             "/api/v1/reports",
@@ -440,6 +441,7 @@ def test_reports_api_plan_create_list_get_markdown_and_quota(
         doc = create_resp.json()["data"]
         report_id = doc["report_id"]
         assert doc["title"] == "品类分析报告"
+        assert doc["generation_mode"] in ("llm", "fallback")
         assert doc["evidence_check"]["verified"] is True
         assert len(doc["artifacts"]) >= 1
         assert len(doc["sections"]) >= 1

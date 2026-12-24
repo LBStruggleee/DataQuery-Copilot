@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 
 import type { DashboardWidget, ReportDocument } from "../apiV1/types";
 import type { QueryResponse } from "../types";
+import { formatLocalDateTime } from "../utils/formatTime";
 import { DashboardPanel, DashboardWidgetCard } from "./DashboardPanel";
 import { ReportDocumentView, ReportPanel } from "./ReportPanel";
 import { EvidenceTracePanel, ResultsPanel, formatTraceEvent, summarizeTrace } from "./ResultsPanel";
+import { Sidebar } from "./Sidebar";
 
 const sampleResult: QueryResponse = {
   question: "各品类销售额",
@@ -252,7 +254,71 @@ describe("ReportPanel & ReportDocumentView", () => {
     expect(html).toContain("分析报告");
     expect(html).toContain("生成分析计划");
     expect(html).toContain("生成可追溯报告");
-    expect(html).toContain("在左侧输入分析目标");
+    expect(html).toContain("输入分析目标，或打开历史报告");
+    expect(html).not.toContain("在左侧输入分析目标");
+  });
+
+  it("ReportDocumentView 渲染 LLM 综合与确定性兜底摘要模式标识", () => {
+    const llmHtml = renderToStaticMarkup(
+      <ReportDocumentView report={{ ...baseDoc, generation_mode: "llm", fallback_reason: null }} />,
+    );
+    expect(llmHtml).toContain("LLM 综合");
+    expect(llmHtml).not.toContain("确定性兜底摘要");
+
+    const fbHtml = renderToStaticMarkup(
+      <ReportDocumentView
+        report={{ ...baseDoc, generation_mode: "fallback", fallback_reason: "timeout" }}
+      />,
+    );
+    expect(fbHtml).toContain("确定性兜底摘要");
+    expect(fbHtml).toContain("timeout");
+  });
+
+  it("formatLocalDateTime 正确格式化 ISO 时间戳并安全回退", () => {
+    const formatted = formatLocalDateTime("2026-12-24T12:33:50+00:00");
+    expect(formatted).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    expect(formatLocalDateTime("")).toBe("—");
+    expect(formatLocalDateTime("not-a-date")).toBe("not-a-date");
+  });
+
+  it("Sidebar 对 REAL 浮点列隐藏唯一徽章，但保留 INTEGER 主键唯一徽章", () => {
+    const html = renderToStaticMarkup(
+      <Sidebar
+        api={{
+          health: null,
+          schema: null,
+          quality: null,
+          loading: false,
+          error: null,
+          status: null,
+          code: null,
+          workspaceTables: [
+            {
+              dataset_id: "orders",
+              name: "电商订单样本（默认）",
+              table_name: "orders",
+              row_count: 5000,
+              columns: [
+                { name: "order_id", type: "INTEGER", is_unique: true },
+                { name: "amount", type: "REAL", is_unique: true },
+              ],
+            },
+          ],
+          relations: [],
+        }}
+        history={[]}
+        onHistorySelect={() => {}}
+        onRefresh={() => {}}
+        apiKey=""
+        onApiKeyChange={() => {}}
+        datasets={[]}
+        selectedDatasetIds={["orders"]}
+        onSelectedDatasetsChange={() => {}}
+        onUploadFile={() => {}}
+      />,
+    );
+    expect((html.match(/col-badge">唯一/g) ?? []).length).toBe(1);
+    expect(html).toContain('title="电商订单样本（默认）"');
   });
 
   it("ReportDocumentView 渲染通过校验标识、章节、[art_N] 证据卡与导出按钮", () => {

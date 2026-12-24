@@ -267,6 +267,8 @@ class ReportPlanRequest(BaseModel):
 class ReportPlanResponse(BaseModel):
     question: str
     sub_questions: list[str]
+    plan_mode: Literal["llm", "fallback"] = "llm"
+    fallback_reason: str | None = None
 
 
 class ReportCreateRequest(BaseModel):
@@ -318,6 +320,8 @@ class ReportDocumentModel(BaseModel):
     sections: list[ReportSectionItem] = Field(default_factory=list)
     artifacts: list[ReportArtifactItem] = Field(default_factory=list)
     evidence_check: EvidenceCheckItem = Field(default_factory=EvidenceCheckItem)
+    generation_mode: Literal["llm", "fallback"] = "fallback"
+    fallback_reason: str | None = None
 
 
 class ReportSummaryItem(BaseModel):

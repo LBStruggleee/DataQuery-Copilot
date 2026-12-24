@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   createReportLive,
@@ -14,6 +14,7 @@ import type {
 } from "../apiV1/types";
 import { ChartIcon, CheckIcon, CopyIcon, SparkIcon, TableIcon } from "../icons";
 import type { QueryResponse } from "../types";
+import { formatLocalDateTime } from "../utils/formatTime";
 import { ChartPreview } from "./ChartPreview";
 
 type Props = {
@@ -173,8 +174,19 @@ export function ReportDocumentView({
           <div className="report-doc__eyebrow">
             <span>报告 #{report.report_id}</span>
             <span>v{report.revision}</span>
-            <span>{report.created_at}</span>
+            <span>{formatLocalDateTime(report.created_at)}</span>
+            {report.generation_mode && (
+              <span
+                className={`mode-badge ${report.generation_mode === "llm" ? "is-llm" : "is-fallback"}`}
+                title={report.generation_mode === "llm" ? "由大模型基于查询证据工件综合撰写" : (report.fallback_reason || "已回退为确定性模板摘要")}
+              >
+                {report.generation_mode === "llm" ? "LLM 综合" : "确定性兜底摘要"}
+              </span>
+            )}
           </div>
+          {report.generation_mode === "fallback" && report.fallback_reason && (
+            <p className="report-mode-note">摘要已回退至确定性模板：{report.fallback_reason}</p>
+          )}
           <h2>{report.title}</h2>
           <p className="report-doc__question">{report.question}</p>
         </div>
@@ -281,6 +293,11 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [savedReports, setSavedReports] = useState<ReportSummary[]>([]);
   const [activeReport, setActiveReport] = useState<ReportDocument | null>(null);
+  const reportMainRef = useRef<HTMLDivElement>(null);
+
+  function scrollToReportMain() {
+    reportMainRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 
   const notify = useCallback((message: string, tone: "info" | "error" = "info") => {
     onNotify?.(message, tone);
@@ -307,7 +324,12 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
     try {
       const res = await planReportLive(trimmed, selectedDatasetIds);
       setSubQuestions(res.data.sub_questions);
-      notify(`已拆解 ${res.data.sub_questions.length} 个子问题，可编辑后生成报告`);
+      if (res.data.plan_mode === "fallback") {
+        const suffix = res.data.fallback_reason ? `（${res.data.fallback_reason}）` : "";
+        notify(`LLM 规划不可用，已回退确定性拆解 ${res.data.sub_questions.length} 个子问题${suffix}`, "error");
+      } else {
+        notify(`已拆解 ${res.data.sub_questions.length} 个子问题，可编辑后生成报告`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "生成分析计划失败";
       setError(msg);
@@ -332,6 +354,7 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
       });
       setActiveReport(res.data);
       await loadReports();
+      scrollToReportMain();
       notify(
         res.data.evidence_check.verified
           ? "报告已生成，所有引用数字均通过证据校验"
@@ -352,6 +375,7 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
     try {
       const res = await getReportLive(reportId);
       setActiveReport(res.data);
+      scrollToReportMain();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "读取报告失败";
       setError(msg);
@@ -507,7 +531,7 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
                       onClick={() => void handleOpenReport(id)}
                     >
                       <strong>{item.title}</strong>
-                      <small>{item.created_at}</small>
+                      <small>{formatLocalDateTime(item.created_at)}</small>
                     </button>
                   );
                 })}
@@ -516,7 +540,7 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
           </div>
         </aside>
 
-        <div className="report-main">
+        <div className="report-main" ref={reportMainRef}>
           {error && (
             <div className="result-state result-state--error inline-error" role="alert">
               <span>操作未完成</span>
@@ -535,7 +559,7 @@ export function ReportPanel({ selectedDatasetIds, onNotify }: Props) {
           {!generating && !activeReport && (
             <div className="empty-stage">
               <span>[ reports ]</span>
-              <strong>在左侧输入分析目标，或打开历史报告</strong>
+              <strong>输入分析目标，或打开历史报告</strong>
               <p>生成后的报告包含章节结论、绑定 SQL 证据卡、数值核验状态及 Markdown 导出。</p>
             </div>
           )}

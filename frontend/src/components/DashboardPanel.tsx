@@ -16,6 +16,7 @@ import type {
 } from "../apiV1/types";
 import { ChartIcon, RefreshIcon, TableIcon } from "../icons";
 import type { QueryResponse } from "../types";
+import { formatLocalDateTime } from "../utils/formatTime";
 import { ChartPreview } from "./ChartPreview";
 
 type Props = {
@@ -196,6 +197,24 @@ export function DashboardPanel({ selectedDatasetIds, refreshToken = 0, onNotify 
     onNotify?.(message, tone);
   }, [onNotify]);
 
+  const runSilentRefresh = useCallback(async (board: DashboardDetail) => {
+    if (board.widgets.length === 0) return;
+    setRefreshing(true);
+    try {
+      const refreshed = await refreshDashboardLive(board.id);
+      const map: Record<string, DashboardRefreshWidget> = {};
+      for (const item of refreshed.data.widgets) {
+        map[item.widget_id] = item;
+      }
+      setRefreshedByWidget(map);
+      setRefreshedAt(refreshed.data.refreshed_at);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "自动刷新看板失败");
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
+
   const loadDashboards = useCallback(async (preferId?: string | null) => {
     setLoading(true);
     setError(null);
@@ -211,15 +230,18 @@ export function DashboardPanel({ selectedDatasetIds, refreshToken = 0, onNotify 
       if (nextId) {
         const dRes = await getDashboardLive(nextId);
         setDetail(dRes.data);
+        await runSilentRefresh(dRes.data);
       } else {
         setDetail(null);
+        setRefreshedByWidget({});
+        setRefreshedAt(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载看板列表失败");
     } finally {
       setLoading(false);
     }
-  }, [activeId]);
+  }, [activeId, runSilentRefresh]);
 
   useEffect(() => {
     void loadDashboards();
@@ -235,6 +257,7 @@ export function DashboardPanel({ selectedDatasetIds, refreshToken = 0, onNotify 
     try {
       const res = await getDashboardLive(id);
       setDetail(res.data);
+      await runSilentRefresh(res.data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载看板详情失败");
     } finally {
@@ -421,7 +444,7 @@ export function DashboardPanel({ selectedDatasetIds, refreshToken = 0, onNotify 
 
       {refreshedAt && (
         <div className="refresh-banner">
-          <span>最近刷新：{refreshedAt}</span>
+          <span>最近刷新：{formatLocalDateTime(refreshedAt)}</span>
           <span>模式：确定性 SQL 重放（零 LLM）</span>
         </div>
       )}

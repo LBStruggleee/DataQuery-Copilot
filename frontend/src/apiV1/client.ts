@@ -54,6 +54,9 @@ export class V1ApiError extends Error {
 
 /** P1-23：所有请求统一 30s 超时，避免后端挂起时前端永远停在加载态。 */
 export const REQUEST_TIMEOUT_MS = 30_000;
+/** OPT-16：多步报告规划与生成涉及多次 LLM 调用，单独放宽超时阈值。 */
+export const REPORT_PLAN_TIMEOUT_MS = 75_000;
+export const REPORT_GENERATE_TIMEOUT_MS = 240_000;
 
 function isAbortLike(error: unknown): boolean {
   const name = error instanceof Error ? error.name : "";
@@ -378,7 +381,7 @@ export async function planReportLive(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ question, ...buildDatasetScopePayload(datasetIds) }),
     signal,
-  });
+  }, REPORT_PLAN_TIMEOUT_MS);
 }
 
 export async function createReportLive(
@@ -396,7 +399,7 @@ export async function createReportLive(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     signal,
-  });
+  }, REPORT_GENERATE_TIMEOUT_MS);
 }
 
 export async function listReportsLive(

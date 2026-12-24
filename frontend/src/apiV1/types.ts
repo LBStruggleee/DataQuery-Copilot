@@ -207,6 +207,8 @@ export interface DashboardRefreshResult {
 export interface ReportPlanResult {
   question: string;
   sub_questions: string[];
+  plan_mode?: "llm" | "fallback";
+  fallback_reason?: string | null;
 }
 
 export interface ReportArtifact {
@@ -250,6 +252,8 @@ export interface ReportDocument {
   sections: ReportSection[];
   artifacts: ReportArtifact[];
   evidence_check: EvidenceCheckResult;
+  generation_mode?: "llm" | "fallback";
+  fallback_reason?: string | null;
 }
 
 export interface ReportSummary {
